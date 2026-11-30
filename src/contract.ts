@@ -66,6 +66,8 @@ const prSchema = z.object({
     passed: z.number(),
     failed: z.number(),
     pending: z.number(),
+    pendingNames: z.array(z.string()).optional(),
+    failedNames: z.array(z.string()).optional(),
   }),
   updatedAt: z.string().nullable().optional(),
   reviewState: z.string().nullable().optional(),

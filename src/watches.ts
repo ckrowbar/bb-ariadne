@@ -10,12 +10,74 @@ export interface GitHubPrRef {
 
 export interface ExternalPrState {
   number: number;
+  title?: string;
   url: string;
   state: "open" | "closed" | "merged";
+  draft?: boolean;
   checksState: "passing" | "failing" | "pending" | "no_checks" | "unknown";
   failedCount: number;
   pendingCount: number;
   passedCount: number;
+  pendingNames?: string[];
+  failedNames?: string[];
+  updatedAt?: string | null;
+  reviewState?: string | null;
+  mergeableState?: string | null;
+}
+
+export function externalPrToSummary(pr: ExternalPrState): PrSummary {
+  let attention: string;
+  if (pr.state !== "open") {
+    attention = pr.state;
+  } else if (pr.mergeableState === "conflicts") {
+    attention = "conflicts";
+  } else if (pr.checksState === "failing") {
+    attention = "checks_failed";
+  } else if (pr.reviewState === "changes_requested") {
+    attention = "changes_requested";
+  } else if (pr.draft) {
+    attention = "draft";
+  } else if (pr.reviewState === "approved" && pr.checksState === "passing") {
+    attention = "ready_to_merge";
+  } else {
+    attention = "open";
+  }
+
+  return {
+    number: pr.number,
+    title: pr.title && pr.title.trim() !== "" ? pr.title : `PR #${pr.number}`,
+    url: pr.url,
+    state: pr.state,
+    attention,
+    checks: {
+      state: pr.checksState,
+      passed: pr.passedCount,
+      failed: pr.failedCount,
+      pending: pr.pendingCount,
+      ...(pr.pendingNames && pr.pendingNames.length > 0 ? { pendingNames: pr.pendingNames } : {}),
+      ...(pr.failedNames && pr.failedNames.length > 0 ? { failedNames: pr.failedNames } : {}),
+    },
+    updatedAt: pr.updatedAt ?? null,
+    reviewState: pr.reviewState ?? null,
+    mergeableState: pr.mergeableState ?? null,
+  };
+}
+
+/** Whether a long-pending active check/command watch should alert Ariadne once. */
+export function shouldNotifyStalledWatch(
+  watch: Pick<Watch, "status" | "kind" | "createdAt">,
+  now: number,
+  staleMinutes: number,
+): boolean {
+  if (staleMinutes <= 0 || watch.status !== "active") return false;
+  if (watch.kind !== "pr-checks" && watch.kind !== "command") return false;
+  return now - watch.createdAt >= staleMinutes * 60_000;
+}
+
+function formatCheckNames(names: string[] | undefined, max = 3): string {
+  if (!names || names.length === 0) return "";
+  if (names.length <= max) return names.join(", ");
+  return `${names.slice(0, max).join(", ")} +${names.length - max} more`;
 }
 
 export interface WatchEvalContext {
@@ -130,6 +192,8 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
       let failedCount = 0;
       let pendingCount = 0;
       let passedCount = 0;
+      let pendingNames: string[] | undefined;
+      let failedNames: string[] | undefined;
       let url = watch.target;
 
       if (watch.target === "self") {
@@ -143,6 +207,8 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
         failedCount = pr.checks.failed;
         pendingCount = pr.checks.pending;
         passedCount = pr.checks.passed;
+        pendingNames = pr.checks.pendingNames;
+        failedNames = pr.checks.failedNames;
         url = pr.url;
       } else {
         const ref = parsePrTarget(watch.target);
@@ -155,6 +221,8 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
         failedCount = pr.failedCount;
         pendingCount = pr.pendingCount;
         passedCount = pr.passedCount;
+        pendingNames = pr.pendingNames;
+        failedNames = pr.failedNames;
         url = pr.url;
       }
 
@@ -180,13 +248,17 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
         };
       }
       if (checksState === "failing") {
+        const failedList = formatCheckNames(failedNames);
+        const failedPart = failedList !== "" ? `${failedCount} failed: ${failedList}; ` : `${failedCount} failed, `;
         return {
           status: "triggered",
           state: "failing",
-          detail: `PR checks failed (${failedCount} failed, ${passedCount} passed, ${pendingCount} pending): ${url}`,
+          detail: `PR checks failed (${failedPart}${passedCount} passed, ${pendingCount} pending): ${url}`,
         };
       }
-      return { status: "pending", state: `checks ${checksState} (${pendingCount} pending)` };
+      const pendingList = formatCheckNames(pendingNames);
+      const pendingPart = pendingList !== "" ? `${pendingCount} pending: ${pendingList}` : `${pendingCount} pending`;
+      return { status: "pending", state: `checks ${checksState} (${pendingPart})` };
     }
 
     case "command": {

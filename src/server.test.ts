@@ -1233,6 +1233,255 @@ test("ariadne_delete_thread deletes completed/unneeded threads in this workstrea
   await harness.lifecycle.dispose();
 });
 
+test("personal-workspace tasks fall back to task.prUrl via GitHub API and stalled pr-checks watches alert Ariadne once", async () => {
+  const { bb, harness } = makeHarness({
+    settings: {
+      githubTokenCommand: "echo fake-token",
+      stuckMinutes: 20,
+      verifyByDefault: false,
+    },
+  });
+  await plugin(bb);
+
+  const ws = (await harness.behavior.callRpc("workstream_create", {
+    name: "personal-docs",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Update public docs", prompt: "Update docs PR", verifyMode: "off" },
+    { threadId: ws.ariadneThreadId },
+  );
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Update API spec", prompt: "Update spec PR", verifyMode: "off" },
+    { threadId: ws.ariadneThreadId },
+  );
+
+  let board = (await harness.behavior.callRpc("board", { workstream: "personal-docs" })) as {
+    tasks: {
+      id: string;
+      title: string;
+      status: string;
+      workerThreadId: string;
+      pr: { number: number; attention: string; checks: { state: string; pending: number } } | null;
+      watches: { id: string; status: string; lastState: string | null }[];
+    }[];
+  };
+  const docsTask = board.tasks.find((t) => t.title === "Update public docs")!;
+  const specTask = board.tasks.find((t) => t.title === "Update API spec")!;
+
+  // Neither environment has a git PR in prByEnv (personal workspace), only task.prUrl reported by workers.
+  await harness.behavior.callAgentTool(
+    "ariadne_report",
+    { status: "pr-opened", prUrl: "https://github.com/acme/docs/pull/101", note: "Opened docs draft PR" },
+    { threadId: docsTask.workerThreadId },
+  );
+  await harness.behavior.callAgentTool(
+    "ariadne_report",
+    { status: "pr-opened", prUrl: "https://github.com/acme/api-spec/pull/202", note: "Opened spec draft PR" },
+    { threadId: specTask.workerThreadId },
+  );
+  await harness.behavior.callAgentTool(
+    "ariadne_report",
+    { status: "done", note: "Spec PR ready for review" },
+    { threadId: specTask.workerThreadId },
+  );
+  await harness.behavior.callAgentTool(
+    "ariadne_task_update",
+    { taskId: specTask.id, status: "in-review", harvested: true },
+    { threadId: ws.ariadneThreadId },
+  );
+
+  // Docs worker registers a pr-checks watch; manager registers a pr-merged watch on spec PR.
+  await harness.behavior.callAgentTool(
+    "ariadne_watch",
+    {
+      kind: "pr-checks",
+      target: "https://github.com/acme/docs/pull/101",
+      resumePrompt: "Check lint and report done",
+      expiresInHours: 4,
+    },
+    { threadId: docsTask.workerThreadId },
+  );
+  await harness.behavior.callAgentTool(
+    "ariadne_watch",
+    {
+      taskId: specTask.id,
+      kind: "pr-merged",
+      target: "https://github.com/acme/api-spec/pull/202",
+      resumePrompt: "Confirm merge",
+      expiresInHours: 4,
+    },
+    { threadId: ws.ariadneThreadId },
+  );
+
+  let docsFetchCount = 0;
+  let specMerged = false;
+  let failSpecFetch = false;
+  const realFetch = globalThis.fetch;
+  const realNow = Date.now;
+  let clockOffset = 0;
+
+  globalThis.fetch = (async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes("/acme/docs/pulls/101")) {
+      docsFetchCount++;
+      if (url.endsWith("/reviews?per_page=100")) return new Response(JSON.stringify([]), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          number: 101,
+          title: "Update docs",
+          html_url: "https://github.com/acme/docs/pull/101",
+          state: "open",
+          merged: false,
+          draft: true,
+          updated_at: "2026-11-30T21:21:00Z",
+          mergeable: true,
+          head: { sha: "sha-docs" },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/acme/docs/commits/sha-docs/check-runs")) {
+      return new Response(
+        JSON.stringify({
+          check_runs: [
+            { id: 1, name: "lint-docs", status: "completed", conclusion: "success" },
+            { id: 2, name: "ci/merge-gate", status: "in_progress", conclusion: null },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/acme/docs/commits/sha-docs/status")) {
+      return new Response(
+        JSON.stringify({
+          statuses: [
+            { context: "ci/build_preview", state: "success" },
+            { context: "ci/status", state: "pending" },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/acme/api-spec/")) {
+      if (failSpecFetch) return new Response("service unavailable", { status: 503 });
+      if (url.endsWith("/pulls/202")) {
+        return new Response(
+          JSON.stringify({
+            number: 202,
+            title: "API spec update",
+            html_url: "https://github.com/acme/api-spec/pull/202",
+            state: specMerged ? "closed" : "open",
+            merged: specMerged,
+            draft: true,
+            updated_at: "2026-11-30T21:44:00Z",
+            mergeable: true,
+            head: { sha: "sha-spec" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/commits/sha-spec/check-runs")) {
+        return new Response(
+          JSON.stringify({
+            check_runs: [
+              // Older failure superseded by passing re-run.
+              { id: 10, name: "pipeline-validate", status: "completed", conclusion: "failure" },
+              { id: 20, name: "pipeline-validate", status: "completed", conclusion: "success" },
+              { id: 21, name: "pre-commit", status: "completed", conclusion: "success" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/commits/sha-spec/status")) {
+        return new Response(JSON.stringify({ statuses: [{ context: "ci/status", state: "success" }] }), { status: 200 });
+      }
+      if (url.includes("/pulls/202/reviews")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+    }
+    return new Response("unexpected url: " + url, { status: 404 });
+  }) as typeof fetch;
+
+  Date.now = () => realNow() + clockOffset;
+  try {
+    // First reconcile (t=0): spec PR draft checks go green via GitHub fallback, docs PR fetched once (cached across watch + task refresh), no stale alert yet.
+    let sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    let newSends = harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore);
+    assert.ok(
+      newSends.some((c) => {
+        const arg = c[0] as { threadId: string; input: { text: string }[] };
+        return arg.threadId === ws.ariadneThreadId && arg.input[0]?.text.includes("Draft PR #202 checks are passing");
+      }),
+      "personal-workspace draft PR should notify Ariadne when checks pass via GitHub fallback",
+    );
+    assert.ok(
+      !newSends.some((c) => {
+        const arg = c[0] as { threadId: string; input: { text: string }[] };
+        return arg.input[0]?.text.includes("has been pending for");
+      }),
+      "watch must not alert as stalled before stuckMinutes",
+    );
+    // Per-tick cache shares the PR fetch between watch evaluation and task refresh (2 hits = pulls + reviews, not 4).
+    assert.equal(docsFetchCount, 2, "external PR lookup is cached within a reconcile tick");
+
+    board = (await harness.behavior.callRpc("board", { workstream: "personal-docs" })) as typeof board;
+    const docsAfter0 = board.tasks.find((t) => t.id === docsTask.id)!;
+    const specAfter0 = board.tasks.find((t) => t.id === specTask.id)!;
+    assert.equal(specAfter0.pr?.number, 202);
+    assert.equal(specAfter0.pr?.checks.state, "passing");
+    assert.equal(docsAfter0.pr?.number, 101);
+    assert.equal(docsAfter0.watches[0]?.lastState, "checks pending (2 pending: ci/merge-gate, ci/status)");
+
+    // Transient GitHub outage does not clobber stored task.pr.
+    failSpecFetch = true;
+    await harness.behavior.runCli(["reconcile"]);
+    board = (await harness.behavior.callRpc("board", { workstream: "personal-docs" })) as typeof board;
+    assert.equal(board.tasks.find((t) => t.id === specTask.id)!.pr?.number, 202);
+    failSpecFetch = false;
+
+    // Advance past stuckMinutes (20m) -> stalled pr-checks watch notifies Ariadne once with pending check names, while pr-merged stays quiet.
+    clockOffset += 21 * 60_000;
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    newSends = harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore);
+    const managerMsgs = newSends
+      .filter((c) => (c[0] as { threadId: string }).threadId === ws.ariadneThreadId)
+      .map((c) => (c[0] as { input: { text: string }[] }).input[0]?.text ?? "");
+    assert.ok(
+      managerMsgs.some((m) => m.includes("has been pending for 21 min") && m.includes("ci/merge-gate, ci/status")),
+      "stalled pr-checks watch surfaces elapsed time and pending check names",
+    );
+    assert.ok(
+      !managerMsgs.some((m) => m.includes("pr-merged")),
+      "pr-merged watch must not fire stalled alerts",
+    );
+
+    // Next reconcile while still pending stays quiet (stalled alert fires once per watch).
+    clockOffset += 60_000;
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore).length, 0);
+
+    // Spec PR merges -> personal-workspace task transitions to done via GitHub fallback.
+    specMerged = true;
+    await harness.behavior.runCli(["reconcile"]);
+    board = (await harness.behavior.callRpc("board", { workstream: "personal-docs" })) as typeof board;
+    assert.equal(board.tasks.find((t) => t.id === specTask.id)!.status, "done");
+  } finally {
+    globalThis.fetch = realFetch;
+    Date.now = realNow;
+  }
+
+  await harness.lifecycle.dispose();
+});
+
 test("plugin imports only public SDK surfaces", async () => {
   const scan = await experimental_scanPublicSdkOnly(PACKAGE_ROOT, {
     allow: [

@@ -63,7 +63,15 @@ import {
   shouldRunVerifier,
 } from "./src/reactions.ts";
 import { computeTaskAttention, findDependencyCycle, isDependencySatisfied, planQueuedDispatch } from "./src/scheduler.ts";
-import { evaluateWatch, type GitHubPrRef, parsePrTarget, parseTimerTarget } from "./src/watches.ts";
+import {
+  evaluateWatch,
+  type ExternalPrState,
+  externalPrToSummary,
+  type GitHubPrRef,
+  parsePrTarget,
+  parseTimerTarget,
+  shouldNotifyStalledWatch,
+} from "./src/watches.ts";
 
 interface AriadneMetadata {
   role?: "ariadne" | "worker" | "verifier";
@@ -255,7 +263,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     stuckMinutes: {
       type: "number",
-      label: "Minutes before an idle running worker counts as stuck",
+      label: "Minutes before an idle worker or pending check/command watch counts as stuck",
       default: 30,
     },
     dormantMinutes: {
@@ -1614,6 +1622,47 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     };
   }
 
+  function fetchExternalPrCached(
+    ref: GitHubPrRef,
+    cache?: Map<string, Promise<ExternalPrState>>,
+  ): Promise<ExternalPrState> {
+    const key = `${ref.owner}/${ref.repo}#${ref.number}`;
+    const existing = cache?.get(key);
+    if (existing !== undefined) return existing;
+    const promise = fetchGitHubPr(ref, config.githubTokenCommand);
+    cache?.set(key, promise);
+    return promise;
+  }
+
+  async function resolveTaskPr(
+    task: Task,
+    env: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null,
+    cache?: Map<string, Promise<ExternalPrState>>,
+  ): Promise<{ pr: PrSummary | null; fetched: boolean }> {
+    if (env !== null && env.lifecycle.phase !== "destroyed") {
+      try {
+        const envPr = prSummary(await bb.sdk.environments.pullRequest({ environmentId: env.id }));
+        if (envPr !== null) return { pr: envPr, fetched: true };
+      } catch (error) {
+        if (task.prUrl === null) throw error;
+        bb.log.warn(`environment PR lookup for ${task.id} failed, trying prUrl fallback: ${String(error)}`);
+      }
+    }
+    if (task.prUrl !== null) {
+      const ref = parsePrTarget(task.prUrl);
+      if (ref !== null) {
+        try {
+          const ext = await fetchExternalPrCached(ref, cache);
+          return { pr: externalPrToSummary(ext), fetched: true };
+        } catch (error) {
+          bb.log.warn(`GitHub PR fallback for ${task.id} (${task.prUrl}) failed: ${String(error)}`);
+          return { pr: null, fetched: false };
+        }
+      }
+    }
+    return { pr: null, fetched: true };
+  }
+
   async function worktreeBranch(env: Awaited<ReturnType<typeof bb.sdk.environments.get>>): Promise<string | null> {
     return env.path === null ? env.branchName : ((await currentBranch(env.path)) ?? env.branchName);
   }
@@ -1722,7 +1771,10 @@ Verify each finding against the original task contract, fix real bugs, re-run te
 
   // ------------------------------------------------ control-plane reconciler
 
-  async function evaluateActiveWatches(digest: Map<string, string[]>) {
+  async function evaluateActiveWatches(
+    digest: Map<string, string[]>,
+    externalPrCache: Map<string, Promise<ExternalPrState>>,
+  ) {
     const add = (workstream: string, line: string) => digest.set(workstream, [...(digest.get(workstream) ?? []), line]);
     const watches = store.activeWatches();
     if (watches.length === 0) return false;
@@ -1733,16 +1785,16 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       getTask: (id: string) => store.task(id),
       getTaskPr: async (task: Task) => {
         const environmentId = await environmentIdFor(task);
-        if (environmentId === null) return task.pr;
+        const env = environmentId !== null ? await bb.sdk.environments.get({ environmentId }).catch(() => null) : null;
         try {
-          const pr = prSummary(await bb.sdk.environments.pullRequest({ environmentId }));
+          const { pr, fetched } = await resolveTaskPr(task, env, externalPrCache);
           if (pr !== null) store.updateTask(task.id, { pr, prUrl: pr.url });
-          return pr;
+          return fetched ? pr : task.pr;
         } catch {
           return task.pr;
         }
       },
-      fetchExternalPr: (ref: GitHubPrRef) => fetchGitHubPr(ref, config.githubTokenCommand),
+      fetchExternalPr: (ref: GitHubPrRef) => fetchExternalPrCached(ref, externalPrCache),
       runCommand: async (task: Task | null, command: string) => {
         const environmentId = task !== null ? await environmentIdFor(task) : null;
         const env = environmentId ? await bb.sdk.environments.get({ environmentId }).catch(() => null) : null;
@@ -1808,7 +1860,23 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       try {
         const outcome = await evaluateWatch(watch, task, wsEvalCtx);
         if (outcome.status === "pending") {
-          store.updateWatch(watch.id, { lastCheckedAt: Date.now(), lastState: outcome.state });
+          const now = Date.now();
+          store.updateWatch(watch.id, { lastCheckedAt: now, lastState: outcome.state });
+          if (
+            shouldNotifyStalledWatch(watch, now, config.stuckMinutes) &&
+            store.digestChanged(`watch-stalled:${watch.id}`, "1")
+          ) {
+            const elapsedMin = Math.round((now - watch.createdAt) / 60_000);
+            store.event("watch-stalled", `${watch.id} pending ${elapsedMin}m (${outcome.state})`, ws.name, watch.taskId);
+            const hint = !isManagerWatch
+              ? "Inspect whether a slow or non-blocking check is holding it; keep waiting, cancel via ariadne_watch_cancel, or steer the worker to proceed, and update the user."
+              : "Inspect whether it is stuck on a slow or non-blocking check, update the user, or cancel via ariadne_watch_cancel if no longer needed.";
+            add(
+              ws.name,
+              `Watch ${watch.id} (${watch.kind} ${watch.target}) on ${label} has been pending for ${elapsedMin} min (${outcome.state}). ${hint}`,
+            );
+            changed = true;
+          }
           continue;
         }
         if (outcome.status === "expired") {
@@ -1917,7 +1985,10 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     return changed;
   }
 
-  async function refreshActiveTasksAndReact(digest: Map<string, string[]>): Promise<boolean> {
+  async function refreshActiveTasksAndReact(
+    digest: Map<string, string[]>,
+    externalPrCache: Map<string, Promise<ExternalPrState>>,
+  ): Promise<boolean> {
     const add = (workstream: string, line: string) => digest.set(workstream, [...(digest.get(workstream) ?? []), line]);
     const active = store.activeTasks().filter((t) => {
       const ws = store.workstream(t.workstream);
@@ -1961,18 +2032,23 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         }
 
         const environmentId = await environmentIdFor(task);
-        if (environmentId === null) continue;
-        const env = await bb.sdk.environments.get({ environmentId }).catch(() => null);
-        if (env === null || env.lifecycle.phase === "destroyed") continue;
-        const pr = prSummary(await bb.sdk.environments.pullRequest({ environmentId }));
-        const branch = await worktreeBranch(env);
+        const env = environmentId !== null ? await bb.sdk.environments.get({ environmentId }).catch(() => null) : null;
+        const envActive = env !== null && env.lifecycle.phase !== "destroyed";
+        if (!envActive && task.prUrl === null) continue;
+        const { pr, fetched } = await resolveTaskPr(task, env, externalPrCache);
+        const branch = envActive ? await worktreeBranch(env) : task.branch;
         const nextPrUrl = pr?.url ?? task.prUrl;
         if (
-          JSON.stringify(pr) !== JSON.stringify(task.pr) ||
+          (fetched && JSON.stringify(pr) !== JSON.stringify(task.pr)) ||
           nextPrUrl !== task.prUrl ||
           branch !== task.branch
         ) {
-          store.updateTask(task.id, { pr, prUrl: nextPrUrl, branch });
+          store.updateTask(task.id, {
+            ...(fetched ? { pr } : {}),
+            prUrl: nextPrUrl,
+            branch,
+          });
+          changed = true;
         }
         if (pr === null) continue;
 
@@ -2188,11 +2264,12 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         await retryFailedManagers();
 
         const digest = new Map<string, string[]>();
+        const externalPrCache = new Map<string, Promise<ExternalPrState>>();
         const add = (workstream: string, line: string) => digest.set(workstream, [...(digest.get(workstream) ?? []), line]);
 
         let changed = false;
         // Watches ALWAYS run, even during dormant windows, so waiting tasks never stall.
-        if (await evaluateActiveWatches(digest)) changed = true;
+        if (await evaluateActiveWatches(digest, externalPrCache)) changed = true;
 
         const hasActiveWork =
           Date.now() - lastActivityAt <= config.dormantMinutes * 60_000 ||
@@ -2200,7 +2277,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           store.allTasks().some((t) => t.status === "queued");
 
         if (hasActiveWork) {
-          if (await refreshActiveTasksAndReact(digest)) changed = true;
+          if (await refreshActiveTasksAndReact(digest, externalPrCache)) changed = true;
           if (await dispatchQueuedTasks(digest)) changed = true;
 
           for (const task of store.unharvestedDone()) {
