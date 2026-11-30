@@ -185,7 +185,7 @@ the spike).
 
 | Tool | Does |
 | --- | --- |
-| `ariadne_spawn_worker(title, prompt, links?, dependsOn?, dependsMode?, verifyMode?, queueOnly?, providerId?, model?, reasoningLevel?, serviceTier?, baseBranch?)` | Creates the task row and spawns a nested child worker, or queues it when dependencies are unfinished or `maxConcurrentWorkers` is reached |
+| `ariadne_spawn_worker(title, prompt, links?, dependsOn?, dependsMode?, verifyMode?, queueOnly?, providerId?, model?, reasoningLevel?, serviceTier?, baseBranch?)` | Creates the task row and spawns a nested child worker, or queues it when dependencies are unfinished or `queueOnly` is set |
 | `ariadne_board(status?)` | Lists this workstream's tasks: status, deps, watches, context tokens, runs, worker, branch, PR and checks state, summary |
 | `ariadne_task_update(taskId, status?, prUrl?, summary?, handoff?, harvested?, dependsOn?, dependsMode?, verifyMode?)` | Edits a task (validating dependency acyclicity) |
 | `ariadne_steer(taskId, message?, action?, rotate?, model?, reasoningLevel?)` | Steers a worker, rotates to a fresh nested run on the same worktree, switches model/reasoning live, stops, compacts, or dispatches a queued task immediately |
@@ -237,9 +237,9 @@ waiting:
   and `command` watches; wakes the worker (rotating to a fresh nested run first
   if context is above `workerRotateTokens`) or Ariadne on trigger or expiry
 - **Queue & dependencies:** dispatches `queued` tasks in FIFO order once all
-  `dependsOn` tasks satisfy `dependsMode` (`done` or `pr-opened`) and active
-  slots are below `maxConcurrentWorkers` (`waiting` tasks do not consume slots);
-  escalates if a dependency is `dropped`
+  `dependsOn` tasks satisfy `dependsMode` (`done` or `pr-opened`); thread
+  concurrency is enforced natively by BB (`bb concurrency-limit`); escalates if
+  a dependency is `dropped`
 - **Bounded PR reactions:** auto-steers or rotates workers on failing CI
   (`autoReactCi`), merge conflicts (`autoReactConflicts`), and optionally
   `changes_requested` (`autoReactReviews`) up to `maxReactionRetries` per PR

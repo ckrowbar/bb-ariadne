@@ -35,7 +35,6 @@ function makeHarness(overrides?: {
     pluginId: "ariadne",
     agentSkillIds: ["ariadne-orchestrate"],
     settings: {
-      maxConcurrentWorkers: 2,
       reconcileSeconds: 60,
       autoReactCi: true,
       autoReactConflicts: true,
@@ -278,12 +277,23 @@ test("queued dependencies dispatch automatically when upstream completes and pre
   );
   assert.match(String(res2), /Queued task/);
 
-  let board = (await harness.behavior.callRpc("board", { workstream: "stack" })) as { tasks: { id: string; status: string; workerThreadId: string | null }[] };
+  // Independent tasks dispatch immediately without an Ariadne worker cap.
+  for (const title of ["Extra 1", "Extra 2", "Extra 3"]) {
+    const res = await harness.behavior.callAgentTool(
+      "ariadne_spawn_worker",
+      { title, prompt: `Build ${title}`, verifyMode: "off" },
+      { threadId: ariadneThreadId },
+    );
+    assert.match(String(res), /Spawned worker/);
+  }
+
+  let board = (await harness.behavior.callRpc("board", { workstream: "stack" })) as { tasks: { id: string; title: string; status: string; workerThreadId: string | null }[] };
   const t1 = board.tasks.find((t) => t.id === task1Id)!;
-  const t2 = board.tasks.find((t) => t.id !== task1Id)!;
+  const t2 = board.tasks.find((t) => t.title === "Part 2")!;
   assert.equal(t1.status, "running");
   assert.equal(t2.status, "queued");
   assert.equal(t2.workerThreadId, null);
+  assert.equal(board.tasks.filter((t) => t.status === "running").length, 4);
 
   // Verify nested parentThreadId on Part 1 worker.
   const spawns = harness.inspection.sdk.callsTo("threads.spawn");
@@ -298,11 +308,11 @@ test("queued dependencies dispatch automatically when upstream completes and pre
   );
   await harness.behavior.runCli(["reconcile"]);
 
-  board = (await harness.behavior.callRpc("board", { workstream: "stack" })) as { tasks: { id: string; status: string; workerThreadId: string | null }[] };
+  board = (await harness.behavior.callRpc("board", { workstream: "stack" })) as { tasks: { id: string; title: string; status: string; workerThreadId: string | null }[] };
   const t2After = board.tasks.find((t) => t.id === t2.id)!;
   assert.equal(t2After.status, "running");
   assert.ok(t2After.workerThreadId !== null);
-  const worker2Spawn = harness.inspection.sdk.callsTo("threads.spawn")[2]![0] as { parentThreadId?: string };
+  const worker2Spawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)![0] as { parentThreadId?: string };
   assert.equal(worker2Spawn.parentThreadId, ariadneThreadId);
 
   await harness.lifecycle.dispose();
@@ -624,13 +634,13 @@ test("Ariadne controls its own session, model, compaction, defaults and live set
   );
   await harness.behavior.callAgentTool(
     "ariadne_session",
-    { action: "set-config", configPatch: { maxConcurrentWorkers: 5, verifyByDefault: false } },
+    { action: "set-config", configPatch: { reconcileSeconds: 45, verifyByDefault: false } },
     { threadId: ariadneThreadId },
   );
   const statusOut = String(
     await harness.behavior.callAgentTool("ariadne_session", { action: "status" }, { threadId: ariadneThreadId }),
   );
-  assert.match(statusOut, /maxConcurrentWorkers=5/);
+  assert.match(statusOut, /reconcileSeconds=45/);
   assert.match(statusOut, /verifyByDefault=false/);
   assert.match(statusOut, /https:\/\/jira\.example\/CHAT-1/);
 

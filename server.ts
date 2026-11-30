@@ -2,7 +2,7 @@
 //
 // Ariadne pairs a pinned manager thread per workstream with a deterministic
 // control-plane reconciler: durable zero-token watches, queued task
-// dependencies with concurrency caps, fresh-context worker rotation reusing the
+// dependencies, fresh-context worker rotation reusing the
 // task's worktree, hidden clean-context verification, and bounded CI/conflict
 // reactions. Active workers stay nested under Ariadne via parentThreadId.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -198,12 +198,6 @@ export default async function plugin(bb: BbPluginApi) {
       description:
         "Optional shell command printing an org-scoped GitHub token on stdout ({org} or $ARIADNE_GITHUB_ORG). Falls back to gh auth token.",
       default: "",
-    },
-    maxConcurrentWorkers: {
-      type: "number",
-      label: "Max concurrent workers",
-      description: "Maximum running + verifying tasks across workstreams before new tasks queue.",
-      default: 3,
     },
     reconcileSeconds: {
       type: "number",
@@ -1068,15 +1062,9 @@ export default async function plugin(bb: BbPluginApi) {
 
     const byId = new Map(wsTasks.map((t) => [t.id, t]));
     const depsReady = deps.every((id) => isDependencySatisfied(byId.get(id), dependsMode));
-    const activeCount = store.allTasks().filter((t) => t.status === "running" || t.status === "verifying").length;
-    const cap = Math.max(1, Math.round(config.maxConcurrentWorkers));
 
-    if (args.queueOnly || !depsReady || activeCount >= cap) {
-      const reason = args.queueOnly
-        ? "queued as requested"
-        : !depsReady
-          ? `waiting on ${deps.join(", ")}`
-          : `at concurrency cap (${activeCount}/${cap})`;
+    if (args.queueOnly || !depsReady) {
+      const reason = args.queueOnly ? "queued as requested" : `waiting on ${deps.join(", ")}`;
       store.event("task-queued", reason, ws.name, task.id);
       markActivity();
       publish();
@@ -1899,7 +1887,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       const ws = store.workstream(t.workstream);
       return ws !== undefined && ws.archived_at === null;
     });
-    const plan = planQueuedDispatch(allTasks, Math.max(1, Math.round(config.maxConcurrentWorkers)));
+    const plan = planQueuedDispatch(allTasks);
     let changed = false;
 
     for (const { task, droppedDeps } of plan.blockedByDropped) {
@@ -2430,7 +2418,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
   bb.agents.registerTool({
     name: "ariadne_spawn_worker",
     description:
-      "Create a task and spawn a nested worker in its own worktree, or queue it when dependsOn is unfinished or the concurrency cap is reached.",
+      "Create a task and spawn a nested worker in its own worktree, or queue it when dependsOn is unfinished or queueOnly is set.",
     presentation: { label: { pending: "Spawning worker", completed: "Spawned worker" } },
     parameters: z.object({
       title: z.string().min(1).max(120).describe("Short task title, e.g. 'CHATINTS-2414 notify on join'"),
@@ -2625,7 +2613,6 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       removeLinks: z.array(z.string()).max(20).optional().describe("For set-defaults: remove URLs from the workstream"),
       configPatch: z
         .object({
-          maxConcurrentWorkers: z.number().int().min(1).max(20).optional(),
           reconcileSeconds: z.number().int().min(10).max(3600).optional(),
           autoReactCi: z.boolean().optional(),
           autoReactConflicts: z.boolean().optional(),
@@ -2658,7 +2645,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             `Context: ${tokens !== null ? `${tokens.toLocaleString()} tokens` : "unknown"} (auto-compact at ${config.managerCompactTokens.toLocaleString()})`,
             `Workstream worker defaults: ${JSON.stringify(store.workerExecution(ws))}`,
             `Links: ${store.links(ws).join(", ") || "none"}`,
-            `Orchestrator config: maxConcurrentWorkers=${config.maxConcurrentWorkers}, reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), workerRotateTokens=${config.workerRotateTokens}`,
+            `Orchestrator config: reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), workerRotateTokens=${config.workerRotateTokens}`,
           ];
           return lines.join("\n");
         }
