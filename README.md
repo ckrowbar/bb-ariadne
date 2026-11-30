@@ -5,7 +5,7 @@ Ariadne is a [BB](https://getbb.app) plugin that turns a pinned BB thread into a
 ## Why use Ariadne
 
 - **One manager thread, full visibility underneath:** Hand goals or tickets to your pinned Ariadne thread (`🧶`). Workers run as nested child threads (`🧵`) in their own git worktrees, so you can open or message any worker directly from the BB sidebar.
-- **Deterministic automation without burning manager tokens:** A background daemon handles dependency queuing, concurrency caps, zero-token watches (PR merges, CI checks, timers, commands at either task or workstream scope), bounded retries for failing CI or merge conflicts, and transient provider error retries on manager turns.
+- **Deterministic automation without burning manager tokens:** A background daemon handles dependency queuing, zero-token watches (PR merges, CI checks, timers, commands at either task or workstream scope), bounded retries for failing CI or merge conflicts, and transient provider error retries on manager turns.
 - **Proactive handoffs and draft PR alerts:** When a wave of tasks and watches settles, Ariadne wraps up with status and next options instead of going silent, and alerts you once when a draft PR's checks turn green.
 - **Fresh context on long tasks:** When a worker's context fills up, Ariadne rotates to a fresh worker thread reusing the same worktree and branch while carrying forward the task contract and handoff.
 - **Clean-context verification before review:** Finished code tasks run through a hidden, read-only verifier (`🔍`) that inspects the diff and runs tests independently, routing real bugs back to the worker before asking you to review.
@@ -41,7 +41,7 @@ bb plugin install . --yes
 ### Optional configuration
 
 - **Default models:** Open **Settings > Installed plugins > Ariadne > Agents** to set default providers, models, and reasoning levels for managers, workers, and verifiers (or override them per workstream).
-- **Plugin settings:** Run `bb plugin config ariadne` to configure a branch naming convention, `pluginProjectId` (for self-improvement PRs), `githubTokenCommand` (optional org-scoped HTTPS GitHub token command), concurrency limits, verification defaults, auto-reactions, or rotation/compaction thresholds, then run `bb plugin reload ariadne`.
+- **Plugin settings:** Run `bb plugin config ariadne` to configure a branch naming convention, `pluginProjectId` (for self-improvement PRs), `githubTokenCommand` (optional org-scoped HTTPS GitHub token command), verification defaults, auto-reactions, or rotation/compaction thresholds, then run `bb plugin reload ariadne`. Thread concurrency is managed natively by BB (`bb concurrency-limit`).
 
 ### Update
 

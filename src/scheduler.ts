@@ -64,15 +64,12 @@ export interface DispatchPlan {
 }
 
 /**
- * Computes which `queued` tasks can dispatch now (respecting dependencies and
- * concurrency cap) and which queued tasks are deadlocked by a dropped dependency.
- * FIFO by createdAt so older queued work dispatches first.
+ * Computes which `queued` tasks can dispatch now (respecting dependencies) and
+ * which queued tasks are deadlocked by a dropped dependency. FIFO by createdAt
+ * so older queued work dispatches first; BB's concurrency limits throttle turns.
  */
-export function planQueuedDispatch(allTasks: Task[], maxConcurrentWorkers: number): DispatchPlan {
+export function planQueuedDispatch(allTasks: Task[]): DispatchPlan {
   const byId = new Map(allTasks.map((t) => [t.id, t]));
-  const runningCount = allTasks.filter((t) => t.status === "running" || t.status === "verifying").length;
-  const availableSlots = Math.max(0, maxConcurrentWorkers - runningCount);
-
   const queued = allTasks
     .filter((t) => t.status === "queued")
     .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
@@ -88,7 +85,6 @@ export function planQueuedDispatch(allTasks: Task[], maxConcurrentWorkers: numbe
       blockedByDropped.push({ task, droppedDeps });
       continue;
     }
-    if (ready.length >= availableSlots) continue;
     const allSatisfied = task.dependsOn.every((id) => isDependencySatisfied(byId.get(id), task.dependsMode));
     if (allSatisfied) ready.push(task);
   }
@@ -138,7 +134,7 @@ export function computeTaskAttention(
   if (task.status === "queued") {
     return {
       lane: "queued",
-      reason: task.dependsOn.length > 0 ? `Waiting on ${task.dependsOn.join(", ")}` : "Queued for worker slot",
+      reason: task.dependsOn.length > 0 ? `Waiting on ${task.dependsOn.join(", ")}` : "Queued",
     };
   }
   if (task.status === "in-review") {
