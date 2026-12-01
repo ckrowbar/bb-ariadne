@@ -249,7 +249,8 @@ waiting:
   `managerCompactTokens`, and rotates heavy workers at phase boundaries above
   `workerRotateTokens`
 - **Stuck / harvest / staging / branch cleanup:** flags workers idle in
-  `running` past `stuckMinutes`, nudges Ariadne on unharvested completions and
+  `running` and pending `pr-checks`/`command` watches past `stuckMinutes`,
+  nudges Ariadne on unharvested completions and
   repeated escalations (including memory, `AGENTS.md`, and workflow review),
   detects same-hour staging overlaps, and drains pending local branch cleanups
 

@@ -135,73 +135,199 @@ export async function refreshBase(
   return { sha, fresh: warning === null, warning };
 }
 
+export interface GitHubPrPayload {
+  number: number;
+  title?: string;
+  html_url: string;
+  state: string;
+  merged?: boolean;
+  draft?: boolean;
+  updated_at?: string | null;
+  mergeable?: boolean | null;
+  mergeable_state?: string | null;
+  head?: { sha?: string };
+}
+
+export interface GitHubCheckRunPayload {
+  id?: number;
+  name?: string;
+  status?: string;
+  conclusion?: string | null;
+}
+
+export interface GitHubCommitStatusPayload {
+  context?: string;
+  state?: string;
+}
+
+export interface GitHubReviewPayload {
+  state?: string;
+  user?: { login?: string } | null;
+}
+
+export function summarizeGitHubPr(
+  prJson: GitHubPrPayload,
+  checkRuns: GitHubCheckRunPayload[] | null,
+  commitStatuses: GitHubCommitStatusPayload[] | null,
+  reviews: GitHubReviewPayload[] | null,
+): ExternalPrState {
+  const state: ExternalPrState["state"] = prJson.merged ? "merged" : prJson.state === "closed" ? "closed" : "open";
+  let passedCount = 0;
+  let failedCount = 0;
+  let pendingCount = 0;
+  const pendingNames = new Set<string>();
+  const failedNames = new Set<string>();
+
+  if (checkRuns !== null) {
+    // GitHub returns all runs for the commit including superseded re-runs; keep latest id per check name.
+    const latestByName = new Map<string, GitHubCheckRunPayload>();
+    let unnamedSeq = 0;
+    for (const r of checkRuns) {
+      const key = typeof r.name === "string" && r.name !== "" ? r.name : `__unnamed_${unnamedSeq++}`;
+      const prev = latestByName.get(key);
+      if (prev === undefined || (r.id ?? 0) >= (prev.id ?? 0)) {
+        latestByName.set(key, r);
+      }
+    }
+    for (const r of latestByName.values()) {
+      if (r.status !== "completed") {
+        pendingCount++;
+        if (r.name) pendingNames.add(r.name);
+      } else if (r.conclusion === "success" || r.conclusion === "neutral" || r.conclusion === "skipped") {
+        passedCount++;
+      } else {
+        failedCount++;
+        if (r.name) failedNames.add(r.name);
+      }
+    }
+  }
+
+  if (commitStatuses !== null) {
+    for (const s of commitStatuses) {
+      if (s.state === "success") {
+        passedCount++;
+      } else if (s.state === "pending") {
+        pendingCount++;
+        if (s.context) pendingNames.add(s.context);
+      } else if (s.state === "failure" || s.state === "error") {
+        failedCount++;
+        if (s.context) failedNames.add(s.context);
+      }
+    }
+  }
+
+  const checksFetched = checkRuns !== null || commitStatuses !== null;
+  const totalChecks = passedCount + failedCount + pendingCount;
+  let checksState: ExternalPrState["checksState"] = "unknown";
+  if (checksFetched) {
+    if (totalChecks === 0) checksState = "no_checks";
+    else if (failedCount > 0) checksState = "failing";
+    else if (pendingCount > 0) checksState = "pending";
+    else checksState = "passing";
+  }
+
+  let reviewState: string | null = null;
+  if (reviews !== null) {
+    const latestByUser = new Map<string, string>();
+    for (const rev of reviews) {
+      const login = rev.user?.login;
+      const st = rev.state?.toUpperCase();
+      if (!login || !st) continue;
+      if (st === "APPROVED" || st === "CHANGES_REQUESTED" || st === "DISMISSED") {
+        latestByUser.set(login, st);
+      }
+    }
+    const decisive = [...latestByUser.values()];
+    if (decisive.includes("CHANGES_REQUESTED")) reviewState = "changes_requested";
+    else if (decisive.includes("APPROVED")) reviewState = "approved";
+    else reviewState = "none";
+  }
+
+  let mergeableState: string | null = null;
+  if (prJson.mergeable === false || prJson.mergeable_state === "dirty") {
+    mergeableState = "conflicts";
+  } else if (prJson.mergeable === true) {
+    mergeableState = "mergeable";
+  }
+
+  return {
+    number: prJson.number,
+    title: prJson.title,
+    url: prJson.html_url,
+    state,
+    draft: Boolean(prJson.draft),
+    checksState,
+    failedCount,
+    pendingCount,
+    passedCount,
+    pendingNames: [...pendingNames],
+    failedNames: [...failedNames],
+    updatedAt: prJson.updated_at ?? null,
+    reviewState,
+    mergeableState,
+  };
+}
+
 /**
- * Fetches an external PR's merge and check-runs state via GitHub REST API
- * using the same org-scoped token path as refreshBase.
+ * Fetches an external PR's merge, checks (check-runs + commit statuses), and review state
+ * via GitHub REST API using the same org-scoped token path as refreshBase.
  */
-export async function fetchGitHubPr(ref: GitHubPrRef, tokenCommand = ""): Promise<ExternalPrState> {
+export async function fetchGitHubPr(
+  ref: GitHubPrRef,
+  tokenCommand = "",
+  fetchImpl: typeof fetch = fetch,
+): Promise<ExternalPrState> {
   const token = await githubToken(ref.owner, tokenCommand);
   const headers = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
     "User-Agent": "bb-plugin-ariadne",
   };
-  const prRes = await fetch(`https://api.github.com/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}`, {
+  const prRes = await fetchImpl(`https://api.github.com/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}`, {
     headers,
     signal: AbortSignal.timeout(20_000),
   });
   if (!prRes.ok) {
     throw new Error(`GitHub PR ${ref.owner}/${ref.repo}#${ref.number} returned HTTP ${prRes.status}`);
   }
-  const prJson = (await prRes.json()) as {
-    number: number;
-    html_url: string;
-    state: string;
-    merged: boolean;
-    head?: { sha?: string };
-  };
-  const state: ExternalPrState["state"] = prJson.merged ? "merged" : prJson.state === "closed" ? "closed" : "open";
-  let passedCount = 0;
-  let failedCount = 0;
-  let pendingCount = 0;
-  let checksState: ExternalPrState["checksState"] = "unknown";
-
+  const prJson = (await prRes.json()) as GitHubPrPayload;
+  const isOpen = !prJson.merged && prJson.state !== "closed";
   const sha = prJson.head?.sha;
-  if (typeof sha === "string" && sha !== "") {
-    const checksRes = await fetch(
-      `https://api.github.com/repos/${ref.owner}/${ref.repo}/commits/${sha}/check-runs?per_page=100`,
-      { headers, signal: AbortSignal.timeout(20_000) },
-    );
-    if (checksRes.ok) {
-      const checksJson = (await checksRes.json()) as {
-        check_runs?: { status?: string; conclusion?: string | null }[];
-      };
-      const runs = checksJson.check_runs ?? [];
-      for (const r of runs) {
-        if (r.status !== "completed") {
-          pendingCount++;
-        } else if (r.conclusion === "success" || r.conclusion === "neutral" || r.conclusion === "skipped") {
-          passedCount++;
-        } else {
-          failedCount++;
-        }
-      }
-      if (runs.length === 0) checksState = "no_checks";
-      else if (failedCount > 0) checksState = "failing";
-      else if (pendingCount > 0) checksState = "pending";
-      else checksState = "passing";
+
+  let checkRuns: GitHubCheckRunPayload[] | null = null;
+  let commitStatuses: GitHubCommitStatusPayload[] | null = null;
+  let reviews: GitHubReviewPayload[] | null = null;
+
+  if (isOpen && typeof sha === "string" && sha !== "") {
+    const [checksRes, statusRes, reviewsRes] = await Promise.all([
+      fetchImpl(`https://api.github.com/repos/${ref.owner}/${ref.repo}/commits/${sha}/check-runs?per_page=100`, {
+        headers,
+        signal: AbortSignal.timeout(20_000),
+      }).catch(() => null),
+      fetchImpl(`https://api.github.com/repos/${ref.owner}/${ref.repo}/commits/${sha}/status`, {
+        headers,
+        signal: AbortSignal.timeout(20_000),
+      }).catch(() => null),
+      fetchImpl(`https://api.github.com/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/reviews?per_page=100`, {
+        headers,
+        signal: AbortSignal.timeout(20_000),
+      }).catch(() => null),
+    ]);
+    if (checksRes?.ok) {
+      const checksJson = (await checksRes.json()) as { check_runs?: GitHubCheckRunPayload[] };
+      checkRuns = checksJson.check_runs ?? [];
+    }
+    if (statusRes?.ok) {
+      const statusJson = (await statusRes.json()) as { statuses?: GitHubCommitStatusPayload[] };
+      commitStatuses = statusJson.statuses ?? [];
+    }
+    if (reviewsRes?.ok) {
+      const reviewsJson = (await reviewsRes.json()) as GitHubReviewPayload[];
+      reviews = Array.isArray(reviewsJson) ? reviewsJson : [];
     }
   }
 
-  return {
-    number: prJson.number,
-    url: prJson.html_url,
-    state,
-    checksState,
-    failedCount,
-    pendingCount,
-    passedCount,
-  };
+  return summarizeGitHubPr(prJson, checkRuns, commitStatuses, reviews);
 }
 
 /** Runs a bounded shell condition check for a `command` watch (exit 0 = ready). */

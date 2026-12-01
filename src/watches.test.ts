@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Task, Watch } from "./contract.ts";
 import { EMPTY_EXECUTION } from "./execution.ts";
-import { evaluateWatch, parsePrTarget, parseTimerTarget, type WatchEvalContext } from "./watches.ts";
+import {
+  evaluateWatch,
+  externalPrToSummary,
+  parsePrTarget,
+  parseTimerTarget,
+  shouldNotifyStalledWatch,
+  type WatchEvalContext,
+} from "./watches.ts";
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -154,4 +161,116 @@ test("evaluateWatch handles timer, task-done, external pr-merged, self pr-checks
   const cmdw = makeWatch({ kind: "command", target: "check-deploy" });
   assert.equal((await evaluateWatch(cmdw, task, baseCtx())).status, "pending");
   assert.equal((await evaluateWatch(cmdw, task, baseCtx({ runCommand: async () => ({ ok: true, output: "live" }) }))).status, "triggered");
+});
+
+test("evaluateWatch includes pending and failing check names and truncates long lists", async () => {
+  const task = makeTask();
+  const pw = makeWatch({ kind: "pr-checks", target: "acme/docs#42" });
+
+  const pending = await evaluateWatch(
+    pw,
+    task,
+    baseCtx({
+      fetchExternalPr: async () => ({
+        number: 42,
+        url: "https://github.com/acme/docs/pull/42",
+        state: "open",
+        checksState: "pending",
+        failedCount: 0,
+        pendingCount: 4,
+        passedCount: 5,
+        pendingNames: ["merge-gate", "ci-status", "preview", "lint"],
+      }),
+    }),
+  );
+  assert.equal(pending.status, "pending");
+  assert.equal(pending.state, "checks pending (4 pending: merge-gate, ci-status, preview +1 more)");
+
+  const failing = await evaluateWatch(
+    makeWatch({ kind: "pr-checks", target: "self" }),
+    task,
+    baseCtx({
+      getTaskPr: async () => ({
+        number: 42,
+        title: "Docs",
+        url: "https://github.com/acme/docs/pull/42",
+        state: "open",
+        attention: "checks_failed",
+        checks: { state: "failing", passed: 5, failed: 1, pending: 0, failedNames: ["vale"] },
+      }),
+    }),
+  );
+  assert.equal(failing.status, "triggered");
+  assert.match(failing.detail, /1 failed: vale;/);
+});
+
+test("externalPrToSummary derives attention states consistently", () => {
+  assert.equal(
+    externalPrToSummary({
+      number: 1,
+      url: "https://github.com/o/r/pull/1",
+      state: "open",
+      draft: true,
+      checksState: "passing",
+      passedCount: 3,
+      failedCount: 0,
+      pendingCount: 0,
+    }).attention,
+    "draft",
+  );
+  assert.equal(
+    externalPrToSummary({
+      number: 2,
+      url: "https://github.com/o/r/pull/2",
+      state: "open",
+      draft: false,
+      checksState: "passing",
+      passedCount: 3,
+      failedCount: 0,
+      pendingCount: 0,
+      reviewState: "approved",
+    }).attention,
+    "ready_to_merge",
+  );
+  assert.equal(
+    externalPrToSummary({
+      number: 3,
+      url: "https://github.com/o/r/pull/3",
+      state: "open",
+      draft: true,
+      checksState: "failing",
+      passedCount: 1,
+      failedCount: 1,
+      pendingCount: 0,
+      mergeableState: "conflicts",
+    }).attention,
+    "conflicts",
+  );
+  assert.equal(
+    externalPrToSummary({
+      number: 4,
+      url: "https://github.com/o/r/pull/4",
+      state: "merged",
+      checksState: "unknown",
+      passedCount: 0,
+      failedCount: 0,
+      pendingCount: 0,
+    }).attention,
+    "merged",
+  );
+});
+
+test("shouldNotifyStalledWatch only flags long-pending active pr-checks and command watches", () => {
+  const created = 1_000_000;
+  const at29m = created + 29 * 60_000;
+  const at30m = created + 30 * 60_000;
+
+  assert.equal(shouldNotifyStalledWatch({ status: "active", kind: "pr-checks", createdAt: created }, at29m, 30), false);
+  assert.equal(shouldNotifyStalledWatch({ status: "active", kind: "pr-checks", createdAt: created }, at30m, 30), true);
+  assert.equal(shouldNotifyStalledWatch({ status: "active", kind: "command", createdAt: created }, at30m, 30), true);
+  assert.equal(shouldNotifyStalledWatch({ status: "active", kind: "pr-merged", createdAt: created }, at30m, 30), false);
+  assert.equal(shouldNotifyStalledWatch({ status: "active", kind: "timer", createdAt: created }, at30m, 30), false);
+  assert.equal(shouldNotifyStalledWatch({ status: "active", kind: "task-done", createdAt: created }, at30m, 30), false);
+  assert.equal(shouldNotifyStalledWatch({ status: "triggered", kind: "pr-checks", createdAt: created }, at30m, 30), false);
+  assert.equal(shouldNotifyStalledWatch({ status: "active", kind: "pr-checks", createdAt: created }, at30m, 0), false);
 });
