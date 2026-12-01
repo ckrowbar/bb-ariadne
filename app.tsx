@@ -26,6 +26,7 @@ import type {
   DeletionPreview,
   ExecutionConfig,
   Note,
+  PrCommentPrefs,
   StagingEntry,
   Workstream,
   rpcContract,
@@ -40,6 +41,7 @@ import {
 } from "./src/execution";
 import { workstreamFromSubPath } from "./src/route";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -717,6 +719,8 @@ function NewWorkstreamDialog({ open, onOpenChange }: { open: boolean; onOpenChan
   const [links, setLinks] = useState("");
   const [ariadneOverride, setAriadneOverride] = useState<ExecutionConfig | null>(null);
   const [workerOverride, setWorkerOverride] = useState<ExecutionConfig | null>(null);
+  const [prCommentsUsers, setPrCommentsUsers] = useState(true);
+  const [prCommentsBots, setPrCommentsBots] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -724,6 +728,8 @@ function NewWorkstreamDialog({ open, onOpenChange }: { open: boolean; onOpenChan
     if (!open) return;
     setAriadneOverride(null);
     setWorkerOverride(null);
+    setPrCommentsUsers(true);
+    setPrCommentsBots(false);
     setError(null);
     Promise.all([rpc.call("projects", null), rpc.call("agent_defaults_get", null)]).then(
       ([projectResult, defaultsResult]) => {
@@ -754,12 +760,15 @@ function NewWorkstreamDialog({ open, onOpenChange }: { open: boolean; onOpenChan
         links: links.split("\n").map((l) => l.trim()).filter(Boolean),
         ...(ariadneOverride ? { ariadne: ariadneOverride } : {}),
         ...(workerOverride ? { worker: workerOverride } : {}),
+        prComments: { users: prCommentsUsers, bots: prCommentsBots },
       });
       onOpenChange(false);
       setName("");
       setLinks("");
       setAriadneOverride(null);
       setWorkerOverride(null);
+      setPrCommentsUsers(true);
+      setPrCommentsBots(false);
       navigate.toThread(result.ariadneThreadId);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -817,6 +826,27 @@ function NewWorkstreamDialog({ open, onOpenChange }: { open: boolean; onOpenChan
             onChange={setWorkerOverride}
             onReset={() => setWorkerOverride(null)}
           />
+          <div className="space-y-1.5 text-sm">
+            <span className="block font-medium">Wake Ariadne on PR comments</span>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="inline-flex cursor-pointer items-center gap-2 select-none">
+                <Checkbox
+                  checked={prCommentsUsers}
+                  disabled={pending}
+                  onCheckedChange={(v) => setPrCommentsUsers(v === true)}
+                />
+                <span>Users</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 select-none">
+                <Checkbox
+                  checked={prCommentsBots}
+                  disabled={pending}
+                  onCheckedChange={(v) => setPrCommentsBots(v === true)}
+                />
+                <span>Bots</span>
+              </label>
+            </div>
+          </div>
           <label className="block space-y-1 text-sm">
             <span className="font-medium">Links (optional, one per line)</span>
             <textarea
@@ -931,6 +961,74 @@ function DeleteWorkstreamDialog({
 }
 
 // ------------------------------------------------------------------ pages
+
+function PrCommentsToggleBar({
+  workstream,
+  prefs,
+  disabled,
+  globalDisabled,
+  compact,
+}: {
+  workstream: string;
+  prefs: PrCommentPrefs;
+  disabled?: boolean;
+  globalDisabled?: boolean;
+  compact?: boolean;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [pending, setPending] = useState<"users" | "bots" | null>(null);
+  const [optimistic, setOptimistic] = useState<PrCommentPrefs | null>(null);
+  const current = optimistic ?? prefs;
+
+  useEffect(() => {
+    setOptimistic(null);
+  }, [prefs.users, prefs.bots, workstream]);
+
+  const toggle = async (field: "users" | "bots", checked: boolean) => {
+    setOptimistic({ ...current, [field]: checked });
+    setPending(field);
+    try {
+      await rpc.call("workstream_pr_comments_set", { name: workstream, [field]: checked });
+    } catch (cause) {
+      setOptimistic(null);
+      toast.error(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setPending(null);
+    }
+  };
+
+  return (
+    <div
+      className={cn(
+        "flex flex-wrap items-center gap-x-3 gap-y-1 text-xs",
+        compact ? "mb-3 rounded-md border border-border bg-card px-2.5 py-1.5" : "mt-2",
+      )}
+    >
+      <span className="font-medium text-muted-foreground">PR comments:</span>
+      <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+        <Checkbox
+          checked={current.users}
+          disabled={disabled || pending !== null}
+          onCheckedChange={(v) => void toggle("users", v === true)}
+          aria-label="Wake on user PR comments"
+        />
+        <span>Users</span>
+      </label>
+      <label className="inline-flex cursor-pointer items-center gap-1.5 select-none">
+        <Checkbox
+          checked={current.bots}
+          disabled={disabled || pending !== null}
+          onCheckedChange={(v) => void toggle("bots", v === true)}
+          aria-label="Wake on bot PR comments"
+        />
+        <span>Bots</span>
+      </label>
+      {globalDisabled ? (
+        <span className="text-muted-foreground">(disabled globally in plugin settings)</span>
+      ) : null}
+    </div>
+  );
+}
 
 function Counts({ ws }: { ws: Workstream }) {
   return (
@@ -1087,6 +1185,14 @@ function WorkstreamDetail({ name }: { name: string }) {
           ) : null}
         </p>
       ) : null}
+      {ws !== null ? (
+        <PrCommentsToggleBar
+          workstream={ws.name}
+          prefs={ws.prComments}
+          disabled={ws.archived}
+          globalDisabled={data?.notifyPrCommentsGlobal === false}
+        />
+      ) : null}
       {ws !== null && ws.links.length > 0 ? (
         <p className="mt-2 flex flex-wrap gap-3 text-xs">
           {ws.links.map((link) => (
@@ -1201,6 +1307,15 @@ function ThreadBoardPanel({ threadId }: PluginThreadPanelProps) {
           Full page
         </Button>
       </div>
+      {ws !== null ? (
+        <PrCommentsToggleBar
+          workstream={ws.name}
+          prefs={ws.prComments}
+          disabled={ws.archived}
+          globalDisabled={overview.data?.notifyPrCommentsGlobal === false}
+          compact
+        />
+      ) : null}
       <BoardTable workstream={data.workstream} compact />
     </div>
   );

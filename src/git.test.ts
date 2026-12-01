@@ -505,3 +505,70 @@ test("fetchGitHubPrComments sends If-None-Match ETags, passes since for issue co
   );
   assert.equal(withNew.cursor.lastReviewId, 202);
 });
+
+test("collectNewPrComments honors allowUserComments and allowBotComments independently alongside ignoredAuthors", () => {
+  const baseCursor = {
+    prKey: "acme/app#7",
+    prUpdatedAt: "2026-12-01T10:00:00Z",
+    lastPolledAt: 1000,
+    lastIssueCommentId: 10,
+    lastIssueCommentAt: "2026-12-01T10:00:00Z",
+    lastReviewCommentId: 20,
+    lastReviewId: 30,
+  };
+  const issueItems = [
+    { id: 11, user: { login: "alice", type: "User" }, body: "Human comment", html_url: "u11", created_at: "2026-12-01T10:01:00Z" },
+    { id: 12, user: { login: "review-bot[bot]", type: "Bot" }, body: "Bot suggestion", html_url: "u12", created_at: "2026-12-01T10:02:00Z" },
+    { id: 13, user: { login: "ci-noise[bot]", type: "Bot" }, body: "CI badge", html_url: "u13", created_at: "2026-12-01T10:03:00Z" },
+    { id: 14, user: { login: "app-reviewer", type: "Bot" }, body: "Typed bot without suffix", html_url: "u14", created_at: "2026-12-01T10:04:00Z" },
+  ];
+
+  // Bots only + ignoredAuthors still filters specific bots even when allowBotComments=true.
+  const botsOnly = collectNewPrComments({
+    prKey: "acme/app#7",
+    prUpdatedAt: "2026-12-01T10:04:00Z",
+    now: 2000,
+    cursor: baseCursor,
+    issueComments: { status: "ok", items: issueItems },
+    reviewComments: { status: "not_modified" },
+    reviews: { status: "not_modified" },
+    ignoredAuthors: parseIgnoredAuthors("ci-noise[bot]"),
+    allowUserComments: false,
+    allowBotComments: true,
+  });
+  assert.ok(botsOnly !== null);
+  assert.deepEqual(
+    botsOnly.newComments.map((c) => `${c.author}:${c.isBot}`),
+    ["review-bot[bot]:true", "app-reviewer:true"],
+  );
+  assert.equal(botsOnly.cursor.lastIssueCommentId, 14);
+
+  const digest = formatPrCommentsDigest({
+    taskId: "t_1",
+    taskTitle: "Test",
+    prNumber: 7,
+    prUrl: "https://github.com/acme/app/pull/7",
+    comments: botsOnly.newComments,
+  });
+  assert.match(digest, /@review-bot\[bot\] \(u12\):/);
+  assert.match(digest, /@app-reviewer \(bot\) \(u14\):/);
+
+  // Both enabled includes human + non-ignored bots.
+  const both = collectNewPrComments({
+    prKey: "acme/app#7",
+    prUpdatedAt: "2026-12-01T10:04:00Z",
+    now: 2000,
+    cursor: baseCursor,
+    issueComments: { status: "ok", items: issueItems },
+    reviewComments: { status: "not_modified" },
+    reviews: { status: "not_modified" },
+    ignoredAuthors: parseIgnoredAuthors("ci-noise[bot], alice"),
+    allowUserComments: true,
+    allowBotComments: true,
+  });
+  assert.ok(both !== null);
+  assert.deepEqual(
+    both.newComments.map((c) => c.author),
+    ["review-bot[bot]", "app-reviewer"],
+  );
+});
