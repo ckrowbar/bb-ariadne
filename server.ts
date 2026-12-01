@@ -1977,7 +1977,13 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         if (pr === null) continue;
 
         // Clear transient CI/conflict counters once clean; also reset draft_green dedupe if CI restarts.
-        if (pr.checks.state === "passing" && (task.reactionCounts.ci_failed ?? 0) > 0) {
+        if (
+          pr.checks.state === "passing" &&
+          pr.checks.passed > 0 &&
+          pr.checks.pending === 0 &&
+          pr.checks.failed === 0 &&
+          (task.reactionCounts.ci_failed ?? 0) > 0
+        ) {
           store.resetReaction(task.id, "ci_failed");
         }
         if (

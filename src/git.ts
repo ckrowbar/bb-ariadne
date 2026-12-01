@@ -135,18 +135,205 @@ export async function refreshBase(
   return { sha, fresh: warning === null, warning };
 }
 
+const GITHUB_API_ORIGIN = "https://api.github.com";
+const MAX_CHECK_PAGES = 10;
+
+export interface GitHubCheckRun {
+  id?: number;
+  name?: string | null;
+  status?: string | null;
+  conclusion?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface GitHubCommitStatus {
+  id?: number;
+  context?: string | null;
+  state?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface GitHubChecksSummary {
+  checksState: ExternalPrState["checksState"];
+  passedCount: number;
+  failedCount: number;
+  pendingCount: number;
+}
+
+export interface FetchGitHubPrOptions {
+  token?: string;
+  fetchImpl?: typeof fetch;
+}
+
+function parseTimestamp(value?: string | null): number | null {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function isNewerCommitStatus(candidate: GitHubCommitStatus, current: GitHubCommitStatus): boolean {
+  const candTs = parseTimestamp(candidate.updated_at) ?? parseTimestamp(candidate.created_at);
+  const currTs = parseTimestamp(current.updated_at) ?? parseTimestamp(current.created_at);
+  if (candTs !== null && currTs !== null && candTs !== currTs) {
+    return candTs > currTs;
+  }
+  if (typeof candidate.id === "number" && typeof current.id === "number" && candidate.id !== current.id) {
+    return candidate.id > current.id;
+  }
+  return true;
+}
+
+function latestCommitStatuses(statuses: readonly GitHubCommitStatus[]): GitHubCommitStatus[] {
+  const byContext = new Map<string, GitHubCommitStatus>();
+  const unnamed: GitHubCommitStatus[] = [];
+  for (const status of statuses) {
+    const context = typeof status.context === "string" ? status.context.trim() : "";
+    if (context === "") {
+      unnamed.push(status);
+      continue;
+    }
+    const existing = byContext.get(context);
+    if (existing === undefined || isNewerCommitStatus(status, existing)) {
+      byContext.set(context, status);
+    }
+  }
+  return [...byContext.values(), ...unnamed];
+}
+
 /**
- * Fetches an external PR's merge and check-runs state via GitHub REST API
- * using the same org-scoped token path as refreshBase.
+ * Computes a combined PR check rollup across GitHub CheckRuns and GitHub Commit
+ * StatusContexts. When `complete` is false (e.g. one endpoint errored or
+ * paginated results were truncated), failing/pending observations are still
+ * surfaced, but incomplete data never resolves to "passing" or "no_checks".
  */
-export async function fetchGitHubPr(ref: GitHubPrRef, tokenCommand = ""): Promise<ExternalPrState> {
-  const token = await githubToken(ref.owner, tokenCommand);
+export function summarizeGitHubChecks(
+  checkRuns: readonly GitHubCheckRun[],
+  commitStatuses: readonly GitHubCommitStatus[],
+  options?: { complete?: boolean },
+): GitHubChecksSummary {
+  const complete = options?.complete ?? true;
+  let passedCount = 0;
+  let failedCount = 0;
+  let pendingCount = 0;
+
+  for (const run of checkRuns) {
+    const status = (run.status ?? "").toLowerCase();
+    const conclusion = (run.conclusion ?? "").toLowerCase();
+    if (status !== "completed") {
+      pendingCount++;
+    } else if (conclusion === "success" || conclusion === "neutral" || conclusion === "skipped") {
+      passedCount++;
+    } else {
+      failedCount++;
+    }
+  }
+
+  for (const commitStatus of latestCommitStatuses(commitStatuses)) {
+    const state = (commitStatus.state ?? "").toLowerCase();
+    if (state === "success") {
+      passedCount++;
+    } else if (state === "failure" || state === "error") {
+      failedCount++;
+    } else {
+      // "pending", "expected", or any unknown/missing state stays pending (never passed).
+      pendingCount++;
+    }
+  }
+
+  const total = passedCount + failedCount + pendingCount;
+  let checksState: ExternalPrState["checksState"];
+  if (failedCount > 0) checksState = "failing";
+  else if (pendingCount > 0) checksState = "pending";
+  else if (!complete) checksState = "unknown";
+  else if (total === 0) checksState = "no_checks";
+  else checksState = "passing";
+
+  return { checksState, passedCount, failedCount, pendingCount };
+}
+
+function parseNextLink(linkHeader: string | null): string | null {
+  if (!linkHeader) return null;
+  for (const part of linkHeader.split(",")) {
+    const match = /<([^>]+)>[^,]*;\s*rel="next"(?:\s*;|$)/i.exec(part.trim());
+    if (match !== null) return match[1]!;
+  }
+  return null;
+}
+
+async function fetchGitHubPages<T>(
+  initialUrl: string,
+  headers: Record<string, string>,
+  extract: (json: unknown) => T[] | null,
+  fetchImpl: typeof fetch,
+): Promise<{ items: T[]; complete: boolean }> {
+  const items: T[] = [];
+  let url: string | null = initialUrl;
+  let pages = 0;
+
+  while (url !== null && pages < MAX_CHECK_PAGES) {
+    pages++;
+    let res: Response;
+    try {
+      res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(20_000) });
+    } catch {
+      return { items, complete: false };
+    }
+    if (!res.ok) {
+      return { items, complete: false };
+    }
+    let json: unknown;
+    try {
+      json = await res.json();
+    } catch {
+      return { items, complete: false };
+    }
+    const pageItems = extract(json);
+    if (pageItems === null) {
+      return { items, complete: false };
+    }
+    items.push(...pageItems);
+    const next = parseNextLink(res.headers?.get("link") ?? null);
+    if (next === null) {
+      url = null;
+    } else {
+      let parsed: URL;
+      try {
+        parsed = new URL(next);
+      } catch {
+        return { items, complete: false };
+      }
+      if (parsed.origin !== GITHUB_API_ORIGIN) {
+        return { items, complete: false };
+      }
+      url = parsed.toString();
+    }
+  }
+
+  return { items, complete: url === null };
+}
+
+/**
+ * Fetches an external PR's merge state and combined check rollup (both GitHub
+ * CheckRuns and Commit StatusContexts) via GitHub REST API using the same
+ * org-scoped token path as refreshBase.
+ */
+export async function fetchGitHubPr(
+  ref: GitHubPrRef,
+  tokenCommand = "",
+  options?: FetchGitHubPrOptions,
+): Promise<ExternalPrState> {
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const token = options?.token ?? (await githubToken(ref.owner, tokenCommand));
   const headers = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
     "User-Agent": "bb-plugin-ariadne",
   };
-  const prRes = await fetch(`https://api.github.com/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}`, {
+  const owner = encodeURIComponent(ref.owner);
+  const repo = encodeURIComponent(ref.repo);
+  const prRes = await fetchImpl(`${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls/${ref.number}`, {
     headers,
     signal: AbortSignal.timeout(20_000),
   });
@@ -161,46 +348,49 @@ export async function fetchGitHubPr(ref: GitHubPrRef, tokenCommand = ""): Promis
     head?: { sha?: string };
   };
   const state: ExternalPrState["state"] = prJson.merged ? "merged" : prJson.state === "closed" ? "closed" : "open";
-  let passedCount = 0;
-  let failedCount = 0;
-  let pendingCount = 0;
-  let checksState: ExternalPrState["checksState"] = "unknown";
+  let summary: GitHubChecksSummary = {
+    checksState: "unknown",
+    passedCount: 0,
+    failedCount: 0,
+    pendingCount: 0,
+  };
 
   const sha = prJson.head?.sha;
   if (typeof sha === "string" && sha !== "") {
-    const checksRes = await fetch(
-      `https://api.github.com/repos/${ref.owner}/${ref.repo}/commits/${sha}/check-runs?per_page=100`,
-      { headers, signal: AbortSignal.timeout(20_000) },
-    );
-    if (checksRes.ok) {
-      const checksJson = (await checksRes.json()) as {
-        check_runs?: { status?: string; conclusion?: string | null }[];
-      };
-      const runs = checksJson.check_runs ?? [];
-      for (const r of runs) {
-        if (r.status !== "completed") {
-          pendingCount++;
-        } else if (r.conclusion === "success" || r.conclusion === "neutral" || r.conclusion === "skipped") {
-          passedCount++;
-        } else {
-          failedCount++;
-        }
-      }
-      if (runs.length === 0) checksState = "no_checks";
-      else if (failedCount > 0) checksState = "failing";
-      else if (pendingCount > 0) checksState = "pending";
-      else checksState = "passing";
-    }
+    const encodedSha = encodeURIComponent(sha);
+    const [checkRunsRes, statusesRes] = await Promise.all([
+      fetchGitHubPages<GitHubCheckRun>(
+        `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/commits/${encodedSha}/check-runs?per_page=100&filter=latest`,
+        headers,
+        (json) => {
+          const runs = (json as { check_runs?: unknown } | null)?.check_runs;
+          return Array.isArray(runs) ? (runs as GitHubCheckRun[]) : null;
+        },
+        fetchImpl,
+      ),
+      fetchGitHubPages<GitHubCommitStatus>(
+        `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/commits/${encodedSha}/status?per_page=100`,
+        headers,
+        (json) => {
+          const statuses = (json as { statuses?: unknown } | null)?.statuses;
+          return Array.isArray(statuses) ? (statuses as GitHubCommitStatus[]) : null;
+        },
+        fetchImpl,
+      ),
+    ]);
+    summary = summarizeGitHubChecks(checkRunsRes.items, statusesRes.items, {
+      complete: checkRunsRes.complete && statusesRes.complete,
+    });
   }
 
   return {
     number: prJson.number,
     url: prJson.html_url,
     state,
-    checksState,
-    failedCount,
-    pendingCount,
-    passedCount,
+    checksState: summary.checksState,
+    failedCount: summary.failedCount,
+    pendingCount: summary.pendingCount,
+    passedCount: summary.passedCount,
   };
 }
 

@@ -172,21 +172,22 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
       if (state === "merged" || state === "closed") {
         return { status: "triggered", state, detail: `PR is already ${state}: ${url}` };
       }
-      if (checksState === "passing") {
-        return {
-          status: "triggered",
-          state: "passing",
-          detail: `PR checks passed (${passedCount} passed): ${url}`,
-        };
-      }
-      if (checksState === "failing") {
+      if (checksState === "failing" || failedCount > 0) {
         return {
           status: "triggered",
           state: "failing",
           detail: `PR checks failed (${failedCount} failed, ${passedCount} passed, ${pendingCount} pending): ${url}`,
         };
       }
-      return { status: "pending", state: `checks ${checksState} (${pendingCount} pending)` };
+      if (checksState === "passing" && passedCount > 0 && pendingCount === 0) {
+        return {
+          status: "triggered",
+          state: "passing",
+          detail: `PR checks passed (${passedCount} passed): ${url}`,
+        };
+      }
+      const displayState = checksState === "passing" ? (pendingCount > 0 ? "pending" : "no_checks") : checksState;
+      return { status: "pending", state: `checks ${displayState} (${pendingCount} pending)` };
     }
 
     case "command": {

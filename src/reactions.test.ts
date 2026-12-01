@@ -83,6 +83,18 @@ test("decidePrReaction handles conflicts, changes_requested policy, ready_to_mer
   });
   assert.equal(decidePrReaction({ status: "in-review", reactionCounts: {} }, draftNoChecks, false, defaultPolicy).kind, "none");
 
+  const draftWithPending = makePr({
+    attention: "draft",
+    checks: { state: "passing", passed: 1, failed: 0, pending: 1 },
+  });
+  assert.equal(decidePrReaction({ status: "in-review", reactionCounts: {} }, draftWithPending, false, defaultPolicy).kind, "none");
+
+  const draftWithFailedCount = makePr({
+    attention: "draft",
+    checks: { state: "pending", passed: 1, failed: 1, pending: 1 },
+  });
+  assert.equal(decidePrReaction({ status: "in-review", reactionCounts: {} }, draftWithFailedCount, false, defaultPolicy).kind, "auto-fix-ci");
+
   const draftGreen = makePr({
     attention: "draft",
     checks: { state: "passing", passed: 4, failed: 0, pending: 0 },

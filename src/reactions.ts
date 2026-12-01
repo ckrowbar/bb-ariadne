@@ -41,7 +41,7 @@ export function decidePrReaction(
 
   const prUpdated = pr.updatedAt ?? "";
 
-  if (pr.checks.state === "failing" || pr.attention === "checks_failed") {
+  if (pr.checks.state === "failing" || pr.checks.failed > 0 || pr.attention === "checks_failed") {
     const signature = `ci_failed:${pr.number}:${pr.checks.failed}:${prUpdated}`;
     const used = task.reactionCounts.ci_failed ?? 0;
     if (policy.autoReactCi && used < policy.maxReactionRetries) {
@@ -104,7 +104,13 @@ export function decidePrReaction(
     };
   }
 
-  if (pr.attention === "draft" && pr.checks.state === "passing" && pr.checks.passed > 0) {
+  if (
+    pr.attention === "draft" &&
+    pr.checks.state === "passing" &&
+    pr.checks.passed > 0 &&
+    pr.checks.pending === 0 &&
+    pr.checks.failed === 0
+  ) {
     return {
       kind: "escalate",
       reason: `Draft PR #${pr.number} checks are passing (${pr.checks.passed} passed, ${pr.url}). Check with the user whether to mark it ready for review.`,
