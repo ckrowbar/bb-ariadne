@@ -161,11 +161,11 @@ test("evaluateWatch pr-checks evaluates GitHub CheckRuns alongside Commit Status
   const task = makeTask();
   const externalWatch = makeWatch({
     kind: "pr-checks",
-    target: "https://github.com/ddoghq/dd-source/pull/189159",
+    target: "https://github.com/acme/app/pull/42",
   });
 
   function makeExternalCtx(checkRuns: GitHubCheckRun[], statuses: GitHubCommitStatus[]): WatchEvalContext {
-    const sha = "da69c04058ee8e30d346d239addf6bb8d97927c9";
+    const sha = "abc123def4567890abc123def4567890abc123de";
     return baseCtx({
       fetchExternalPr: (ref) =>
         fetchGitHubPr(ref, "", {
@@ -199,15 +199,15 @@ test("evaluateWatch pr-checks evaluates GitHub CheckRuns alongside Commit Status
     });
   }
 
-  // CheckRun passed ("label") + Commit StatusContext pending ("DDCI Status") => stays pending!
+  // CheckRun passed ("label") + Commit StatusContext pending ("ci/status") => stays pending!
   const pendingOutcome = await evaluateWatch(
     externalWatch,
     task,
     makeExternalCtx(
       [{ name: "label", status: "completed", conclusion: "success" }],
       [
-        { context: "dd-gitlab/dynamic-build-create", state: "success" },
-        { context: "DDCI Status", state: "pending" },
+        { context: "ci/build", state: "success" },
+        { context: "ci/status", state: "pending" },
       ],
     ),
   );
@@ -221,8 +221,8 @@ test("evaluateWatch pr-checks evaluates GitHub CheckRuns alongside Commit Status
     makeExternalCtx(
       [{ name: "label", status: "completed", conclusion: "success" }],
       [
-        { context: "dd-gitlab/dynamic-build-create", state: "success" },
-        { context: "DDCI Status", state: "failure" },
+        { context: "ci/build", state: "success" },
+        { context: "ci/status", state: "failure" },
       ],
     ),
   );
@@ -238,7 +238,7 @@ test("evaluateWatch pr-checks evaluates GitHub CheckRuns alongside Commit Status
     task,
     makeExternalCtx(
       [{ name: "label", status: "completed", conclusion: "success" }],
-      [{ context: "DDCI Status", state: "error" }],
+      [{ context: "ci/status", state: "error" }],
     ),
   );
   assert.equal(errorOutcome.status, "triggered");
@@ -251,8 +251,8 @@ test("evaluateWatch pr-checks evaluates GitHub CheckRuns alongside Commit Status
     makeExternalCtx(
       [{ name: "label", status: "completed", conclusion: "success" }],
       [
-        { context: "dd-gitlab/dynamic-build-create", state: "success" },
-        { context: "DDCI Status", state: "success" },
+        { context: "ci/build", state: "success" },
+        { context: "ci/status", state: "success" },
       ],
     ),
   );
@@ -273,17 +273,17 @@ test("evaluateWatch pr-checks evaluates GitHub CheckRuns alongside Commit Status
 
   // Only Commit StatusContexts => pending, failed, passed all work.
   assert.equal(
-    (await evaluateWatch(externalWatch, task, makeExternalCtx([], [{ context: "DDCI Status", state: "pending" }]))).status,
+    (await evaluateWatch(externalWatch, task, makeExternalCtx([], [{ context: "ci/status", state: "pending" }]))).status,
     "pending",
   );
   assert.equal(
-    (await evaluateWatch(externalWatch, task, makeExternalCtx([], [{ context: "DDCI Status", state: "failure" }]))).state,
+    (await evaluateWatch(externalWatch, task, makeExternalCtx([], [{ context: "ci/status", state: "failure" }]))).state,
     "failing",
   );
   const onlyStatusesPassed = await evaluateWatch(
     externalWatch,
     task,
-    makeExternalCtx([], [{ context: "DDCI Status", state: "success" }]),
+    makeExternalCtx([], [{ context: "ci/status", state: "success" }]),
   );
   assert.equal(onlyStatusesPassed.status, "triggered");
   assert.equal(onlyStatusesPassed.state, "passing");
