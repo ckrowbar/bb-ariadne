@@ -240,11 +240,16 @@ waiting:
   `dependsOn` tasks satisfy `dependsMode` (`done` or `pr-opened`); thread
   concurrency is enforced natively by BB (`bb concurrency-limit`); escalates if
   a dependency is `dropped`
-- **Bounded PR reactions:** auto-steers or rotates workers on failing CI
+- **Bounded PR reactions and comment wake-ups:** auto-steers or rotates workers on failing CI
   (`autoReactCi`), merge conflicts (`autoReactConflicts`), and optionally
   `changes_requested` (`autoReactReviews`) up to `maxReactionRetries` per PR
-  event, then escalates to Ariadne. Merged PRs move tasks to `done` and
-  re-trigger queue dispatch
+  event, then escalates to Ariadne. When `notifyPrComments` is enabled (default
+  on), polls GitHub inline review comments, conversation comments, and review
+  bodies for open task PRs (gated by `pr.updatedAt` and ETag/304 fallback,
+  filtering out bots and `ignoredCommentAuthors` while allowing PR author
+  comments) and wakes Ariadne to triage new comments without auto-posting
+  external replies. Merged PRs move tasks to `done` and re-trigger queue
+  dispatch
 - **Context hygiene:** auto-compacts idle Ariadne manager threads above
   `managerCompactTokens`, and rotates heavy workers at phase boundaries above
   `workerRotateTokens`

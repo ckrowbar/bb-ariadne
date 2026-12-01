@@ -39,6 +39,8 @@ function makeHarness(overrides?: {
       autoReactCi: true,
       autoReactConflicts: true,
       autoReactReviews: false,
+      notifyPrComments: false,
+      ignoredCommentAuthors: "",
       maxReactionRetries: 2,
       verifyByDefault: true,
       maxVerifyRetries: 1,
@@ -1474,6 +1476,218 @@ test("personal-workspace tasks fall back to task.prUrl via GitHub API and stalle
     await harness.behavior.runCli(["reconcile"]);
     board = (await harness.behavior.callRpc("board", { workstream: "personal-docs" })) as typeof board;
     assert.equal(board.tasks.find((t) => t.id === specTask.id)!.status, "done");
+  } finally {
+    globalThis.fetch = realFetch;
+    Date.now = realNow;
+  }
+
+  await harness.lifecycle.dispose();
+});
+
+test("reconciler wakes Ariadne on new non-bot PR comments (including PR author), gates by updatedAt/ETag, and stops after merge", async () => {
+  const prByEnv = new Map<string, Record<string, unknown>>();
+  const { bb, harness } = makeHarness({
+    prByEnv,
+    settings: {
+      githubTokenCommand: "echo fake-token",
+      notifyPrComments: true,
+      ignoredCommentAuthors: "release-helper",
+      verifyByDefault: false,
+    },
+  });
+  await plugin(bb);
+
+  const ws = (await harness.behavior.callRpc("workstream_create", {
+    name: "comments-ws",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Add rate limiter", prompt: "Implement rate limiter", verifyMode: "off" },
+    { threadId: ws.ariadneThreadId },
+  );
+  let board = (await harness.behavior.callRpc("board", { workstream: "comments-ws" })) as {
+    tasks: { id: string; workerThreadId: string; environmentId: string; status: string }[];
+  };
+  const task = board.tasks[0]!;
+
+  prByEnv.set(task.environmentId, {
+    number: 77,
+    title: "Add rate limiter",
+    url: "https://github.com/acme/app/pull/77",
+    state: "open",
+    attention: "none",
+    checks: { state: "passing", passedCount: 3, failedCount: 0, pendingCount: 0 },
+    updatedAt: "2026-12-01T10:00:00Z",
+    review: { state: "none" },
+    mergeability: { state: "mergeable" },
+  });
+  await harness.behavior.callAgentTool(
+    "ariadne_report",
+    { status: "done", note: "PR opened", prUrl: "https://github.com/acme/app/pull/77" },
+    { threadId: task.workerThreadId },
+  );
+
+  let issueComments: Record<string, unknown>[] = [
+    { id: 1, user: { login: "alice", type: "User" }, body: "Historical comment", html_url: "https://github.com/acme/app/pull/77#issuecomment-1", created_at: "2026-12-01T09:00:00Z" },
+  ];
+  let reviewComments: Record<string, unknown>[] = [];
+  let reviews: Record<string, unknown>[] = [];
+  let commentFetchCalls = 0;
+  let sawConditional304 = false;
+  let issueEtag = '"ic-v1"';
+  let reviewCommentEtag = '"rc-v1"';
+  let reviewEtag = '"rev-v1"';
+
+  const realFetch = globalThis.fetch;
+  const realNow = Date.now;
+  let clockOffset = 0;
+
+  globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const inm = headers["If-None-Match"];
+    if (url.includes("/acme/app/issues/77/comments")) {
+      commentFetchCalls++;
+      if (inm === issueEtag) {
+        sawConditional304 = true;
+        return new Response(null, { status: 304 });
+      }
+      return new Response(JSON.stringify(issueComments), { status: 200, headers: { etag: issueEtag } });
+    }
+    if (url.includes("/acme/app/pulls/77/comments")) {
+      commentFetchCalls++;
+      if (inm === reviewCommentEtag) {
+        sawConditional304 = true;
+        return new Response(null, { status: 304 });
+      }
+      return new Response(JSON.stringify(reviewComments), { status: 200, headers: { etag: reviewCommentEtag } });
+    }
+    if (url.includes("/acme/app/pulls/77/reviews")) {
+      commentFetchCalls++;
+      if (inm === reviewEtag) {
+        sawConditional304 = true;
+        return new Response(null, { status: 304 });
+      }
+      return new Response(JSON.stringify(reviews), { status: 200, headers: { etag: reviewEtag } });
+    }
+    return new Response("unexpected: " + url, { status: 404 });
+  }) as typeof fetch;
+
+  Date.now = () => realNow() + clockOffset;
+  try {
+    // 1. First reconcile seeds comment cursor silently (historical comment #1 must not wake Ariadne).
+    let sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(commentFetchCalls, 3);
+    assert.ok(
+      !harness.inspection.sdk
+        .callsTo("threads.send")
+        .slice(sendsBefore)
+        .some((c) => (c[0] as { input: { text: string }[] }).input[0]?.text.includes("New PR comment")),
+      "initial seed must not wake Ariadne for historical comments",
+    );
+
+    // 2. Quiet reconcile with same pr.updatedAt makes zero comment API calls.
+    commentFetchCalls = 0;
+    clockOffset += 60_000;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(commentFetchCalls, 0, "unchanged pr.updatedAt skips comment fetches");
+
+    // 3. Bot + ignored author + edited historical comment bump pr.updatedAt -> cursor advances, Ariadne stays quiet.
+    issueComments = [
+      { id: 1, user: { login: "alice", type: "User" }, body: "Historical comment (edited)", html_url: "https://github.com/acme/app/pull/77#issuecomment-1", created_at: "2026-12-01T09:00:00Z" },
+      { id: 2, user: { login: "ci-checks[bot]", type: "Bot" }, body: "Build table", html_url: "https://github.com/acme/app/pull/77#issuecomment-2", created_at: "2026-12-01T10:02:00Z" },
+      { id: 3, user: { login: "release-helper", type: "User" }, body: "Release note check", html_url: "https://github.com/acme/app/pull/77#issuecomment-3", created_at: "2026-12-01T10:03:00Z" },
+    ];
+    issueEtag = '"ic-v2"';
+    prByEnv.set(task.environmentId, { ...prByEnv.get(task.environmentId)!, updatedAt: "2026-12-01T10:03:00Z" });
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    clockOffset += 60_000;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(commentFetchCalls, 3);
+    assert.ok(
+      !harness.inspection.sdk
+        .callsTo("threads.send")
+        .slice(sendsBefore)
+        .some((c) => (c[0] as { input: { text: string }[] }).input[0]?.text.includes("New PR comment")),
+      "bot and ignored-author comments must not wake Ariadne",
+    );
+
+    // 4. Reviewer inline comment + PR author comment + review summary -> wakes Ariadne once with all three.
+    issueComments = [
+      ...issueComments,
+      { id: 4, user: { login: "pr-author", type: "User" }, body: "Please add a unit test for burst traffic", html_url: "https://github.com/acme/app/pull/77#issuecomment-4", created_at: "2026-12-01T10:05:00Z" },
+    ];
+    reviewComments = [
+      { id: 10, user: { login: "bob", type: "User" }, body: "Avoid unbounded map growth", path: "src/limiter.ts", line: 27, html_url: "https://github.com/acme/app/pull/77#discussion_r10", created_at: "2026-12-01T10:04:00Z" },
+    ];
+    reviews = [
+      { id: 20, state: "COMMENTED", body: "One small question inline", user: { login: "bob", type: "User" }, html_url: "https://github.com/acme/app/pull/77#pullrequestreview-20", submitted_at: "2026-12-01T10:04:30Z" },
+    ];
+    issueEtag = '"ic-v3"';
+    reviewCommentEtag = '"rc-v2"';
+    reviewEtag = '"rev-v2"';
+    prByEnv.set(task.environmentId, { ...prByEnv.get(task.environmentId)!, updatedAt: "2026-12-01T10:05:00Z" });
+
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    clockOffset += 60_000;
+    await harness.behavior.runCli(["reconcile"]);
+    const wakeTexts = harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBefore)
+      .filter((c) => (c[0] as { threadId: string }).threadId === ws.ariadneThreadId)
+      .map((c) => (c[0] as { input: { text: string }[] }).input[0]?.text ?? "");
+    assert.equal(wakeTexts.length, 1, "all new comments batch into a single Ariadne wake-up");
+    assert.match(wakeTexts[0]!, /\[review comment\] @bob on src\/limiter\.ts:27/);
+    assert.match(wakeTexts[0]!, /\[review \(COMMENTED\)\] @bob/);
+    assert.match(wakeTexts[0]!, /\[PR comment\] @pr-author/);
+    assert.match(wakeTexts[0]!, /Please add a unit test for burst traffic/);
+
+    // 5. Fallback poll after 10 minutes with unchanged updatedAt uses If-None-Match -> 304, no wake-up.
+    commentFetchCalls = 0;
+    sawConditional304 = false;
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    clockOffset += 11 * 60_000;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(commentFetchCalls, 3);
+    assert.equal(sawConditional304, true, "fallback poll sends If-None-Match and handles 304");
+    assert.equal(harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore).length, 0);
+
+    // 6. ariadne_session can tune notifyPrComments and ignoredCommentAuthors live; disabling skips fetches on open PRs.
+    await harness.behavior.callAgentTool(
+      "ariadne_session",
+      { action: "set-config", configPatch: { notifyPrComments: false, ignoredCommentAuthors: "release-helper,qa-bot" } },
+      { threadId: ws.ariadneThreadId },
+    );
+    const statusOut = String(
+      await harness.behavior.callAgentTool("ariadne_session", { action: "status" }, { threadId: ws.ariadneThreadId }),
+    );
+    assert.match(statusOut, /notifyPrComments=false/);
+    commentFetchCalls = 0;
+    prByEnv.set(task.environmentId, { ...prByEnv.get(task.environmentId)!, updatedAt: "2026-12-01T10:20:00Z" });
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(commentFetchCalls, 0);
+
+    // 7. Re-enabling and merging PR -> task moves to done and comment polling stops cleanly.
+    await harness.behavior.callAgentTool(
+      "ariadne_session",
+      { action: "set-config", configPatch: { notifyPrComments: true } },
+      { threadId: ws.ariadneThreadId },
+    );
+    commentFetchCalls = 0;
+    prByEnv.set(task.environmentId, {
+      ...prByEnv.get(task.environmentId)!,
+      state: "merged",
+      attention: "merged",
+      updatedAt: "2026-12-01T10:25:00Z",
+    });
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(commentFetchCalls, 0, "merged PR must not poll comments");
+    board = (await harness.behavior.callRpc("board", { workstream: "comments-ws" })) as typeof board;
+    assert.equal(board.tasks[0]!.status, "done");
   } finally {
     globalThis.fetch = realFetch;
     Date.now = realNow;

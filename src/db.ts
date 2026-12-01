@@ -432,10 +432,10 @@ export function openStore(bb: BbPluginApi) {
         const runThreads = db.prepare("SELECT thread_id FROM task_runs WHERE workstream = ?").all(name) as {
           thread_id: string;
         }[];
-        const delDigest = db.prepare("DELETE FROM digest_state WHERE key IN (?, ?, ?, ?, ?)");
+        const delDigest = db.prepare("DELETE FROM digest_state WHERE key IN (?, ?, ?, ?, ?, ?)");
         const delTurn = db.prepare("DELETE FROM turn_state WHERE worker_thread_id = ?");
         for (const { id, worker_thread_id } of tasks) {
-          delDigest.run(`pr:${id}`, `stuck:${id}`, `harvest:${id}`, `react:${id}`, `dep-drop:${id}`);
+          delDigest.run(`pr:${id}`, `pr-comments:${id}`, `stuck:${id}`, `harvest:${id}`, `react:${id}`, `dep-drop:${id}`);
           if (worker_thread_id !== null) delTurn.run(worker_thread_id);
         }
         db.prepare("DELETE FROM digest_state WHERE key IN (?, ?, ?)").run(`compact:${name}`, `inflight:${name}`, `mgr-reply:${name}`);
