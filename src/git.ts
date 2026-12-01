@@ -339,6 +339,7 @@ export function summarizeGitHubPr(
     passedCount,
     pendingNames: [...pendingNames],
     failedNames: [...failedNames],
+    headSha: typeof prJson.head?.sha === "string" && prJson.head.sha !== "" ? prJson.head.sha : null,
     updatedAt: prJson.updated_at ?? null,
     reviewState,
     mergeableState,

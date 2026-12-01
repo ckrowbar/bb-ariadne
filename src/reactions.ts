@@ -39,10 +39,19 @@ export function decidePrReaction(
     return { kind: "none" };
   }
 
-  const prUpdated = pr.updatedAt ?? "";
+  // Parked tasks (waiting/blocked/queued) skip negative reactions and failure
+  // escalations, while still surfacing merged/green recovery signals.
+  const parked = task.status === "waiting" || task.status === "blocked" || task.status === "queued";
+  const headPart = pr.headSha ?? "";
 
-  if (pr.checks.state === "failing" || pr.attention === "checks_failed") {
-    const signature = `ci_failed:${pr.number}:${pr.checks.failed}:${prUpdated}`;
+  if (!parked && (pr.checks.state === "failing" || pr.attention === "checks_failed")) {
+    const failedList = [...(pr.checks.failedNames ?? [])]
+      .map((n) => n.trim())
+      .filter(Boolean)
+      .sort()
+      .join(",");
+    const failureKey = failedList !== "" ? failedList : String(pr.checks.failed);
+    const signature = `ci_failed:${pr.number}:${headPart}:${failureKey}`;
     const used = task.reactionCounts.ci_failed ?? 0;
     if (policy.autoReactCi && used < policy.maxReactionRetries) {
       return {
@@ -59,8 +68,8 @@ export function decidePrReaction(
     return { kind: "escalate", reason: why, signature };
   }
 
-  if (pr.attention === "conflicts" || pr.mergeableState === "conflicts") {
-    const signature = `conflicts:${pr.number}:${prUpdated}`;
+  if (!parked && (pr.attention === "conflicts" || pr.mergeableState === "conflicts")) {
+    const signature = `conflicts:${pr.number}:${headPart}`;
     const used = task.reactionCounts.conflicts ?? 0;
     if (policy.autoReactConflicts && used < policy.maxReactionRetries) {
       return {
@@ -77,8 +86,8 @@ export function decidePrReaction(
     return { kind: "escalate", reason: why, signature };
   }
 
-  if (pr.attention === "changes_requested" || pr.reviewState === "changes_requested") {
-    const signature = `changes_requested:${pr.number}:${prUpdated}`;
+  if (!parked && (pr.attention === "changes_requested" || pr.reviewState === "changes_requested")) {
+    const signature = `changes_requested:${pr.number}:${headPart}`;
     const used = task.reactionCounts.changes_requested ?? 0;
     if (policy.autoReactReviews && used < policy.maxReactionRetries) {
       return {
@@ -96,7 +105,12 @@ export function decidePrReaction(
     };
   }
 
-  if (pr.attention === "ready_to_merge") {
+  if (
+    pr.attention === "ready_to_merge" &&
+    pr.checks.state !== "failing" &&
+    pr.checks.failed === 0 &&
+    pr.mergeableState !== "conflicts"
+  ) {
     return {
       kind: "escalate",
       reason: `PR #${pr.number} is approved and checks are passing (${pr.url}). Ready for your review/merge.`,
@@ -104,7 +118,13 @@ export function decidePrReaction(
     };
   }
 
-  if (pr.attention === "draft" && pr.checks.state === "passing" && pr.checks.passed > 0) {
+  if (
+    pr.attention === "draft" &&
+    pr.checks.state === "passing" &&
+    pr.checks.passed > 0 &&
+    pr.checks.failed === 0 &&
+    pr.mergeableState !== "conflicts"
+  ) {
     return {
       kind: "escalate",
       reason: `Draft PR #${pr.number} checks are passing (${pr.checks.passed} passed, ${pr.url}). Check with the user whether to mark it ready for review.`,

@@ -1357,7 +1357,10 @@ export default async function plugin(bb: BbPluginApi) {
     if (result.passed) {
       store.resetReaction(task.id, "verify_failed");
       const hasOpenPr = task.prUrl !== null && task.pr?.state !== "merged";
-      const nextStatus = hasOpenPr ? "in-review" : "done";
+      // Preserve parked/terminal states if the manager moved the task while verification was running.
+      const preserveStatus =
+        task.status === "waiting" || task.status === "blocked" || task.status === "done" || task.status === "dropped";
+      const nextStatus = preserveStatus ? task.status : hasOpenPr ? "in-review" : "done";
       const handoff = [task.handoff, `Verified (${verifierThreadId}): ${result.summary}${checksBlock}`]
         .filter(Boolean)
         .join("\n\n")
@@ -2101,9 +2104,16 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         }
         if (pr === null) continue;
 
-        // Clear transient CI/conflict counters once clean; also reset draft_green dedupe if CI restarts.
+        // Clear transient CI/conflict counters and stale reaction/escalation dedupe once a condition clears.
+        const clearDigestPrefix = (key: string, prefix: string) => {
+          if (store.digestValue(key)?.startsWith(prefix)) store.clearDigest(key);
+        };
         if (pr.checks.state === "passing" && (task.reactionCounts.ci_failed ?? 0) > 0) {
           store.resetReaction(task.id, "ci_failed");
+        }
+        if (pr.checks.state !== "failing" && pr.attention !== "checks_failed") {
+          clearDigestPrefix(`react:${task.id}`, "ci_failed:");
+          clearDigestPrefix(`pr:${task.id}`, "ci_failed:");
         }
         if (
           (pr.checks.state === "pending" || pr.checks.state === "failing") &&
@@ -2111,8 +2121,14 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         ) {
           store.clearDigest(`pr:${task.id}`);
         }
-        if (pr.attention !== "conflicts" && pr.mergeableState !== "conflicts" && (task.reactionCounts.conflicts ?? 0) > 0) {
-          store.resetReaction(task.id, "conflicts");
+        if (pr.attention !== "conflicts" && pr.mergeableState !== "conflicts") {
+          if ((task.reactionCounts.conflicts ?? 0) > 0) store.resetReaction(task.id, "conflicts");
+          clearDigestPrefix(`react:${task.id}`, "conflicts:");
+          clearDigestPrefix(`pr:${task.id}`, "conflicts:");
+        }
+        if (pr.attention !== "changes_requested" && pr.reviewState !== "changes_requested") {
+          clearDigestPrefix(`react:${task.id}`, "changes_requested:");
+          clearDigestPrefix(`pr:${task.id}`, "changes_requested:");
         }
 
         const latestTask = store.task(task.id)!;

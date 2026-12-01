@@ -1696,6 +1696,181 @@ test("reconciler wakes Ariadne on new non-bot PR comments (including PR author),
   await harness.lifecycle.dispose();
 });
 
+test("waiting/blocked tasks skip CI reactions, updatedAt-only bumps do not spam escalations, and verifier pass preserves waiting", async () => {
+  const prByEnv = new Map<string, Record<string, unknown>>();
+  const { bb, harness, threads } = makeHarness({
+    prByEnv,
+    settings: {
+      maxReactionRetries: 1,
+      autoReactCi: true,
+      verifyByDefault: true,
+      notifyPrComments: false,
+    },
+  });
+  await plugin(bb);
+
+  const ws = (await harness.behavior.callRpc("workstream_create", {
+    name: "parked-ci",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Migration-dependent PR", prompt: "Implement feature", verifyMode: "always" },
+    { threadId: ws.ariadneThreadId },
+  );
+  let board = (await harness.behavior.callRpc("board", { workstream: "parked-ci" })) as {
+    tasks: { id: string; status: string; workerThreadId: string; environmentId: string; reactionCounts: Record<string, number> }[];
+  };
+  const task = board.tasks[0]!;
+
+  // Worker opens draft PR and reports done -> starts hidden verifier.
+  prByEnv.set(task.environmentId, {
+    number: 301,
+    title: "Migration-dependent PR",
+    url: "https://github.com/acme/app/pull/301",
+    state: "draft",
+    attention: "checks_failed",
+    checks: { state: "failing", passedCount: 1, failedCount: 1, pendingCount: 0, totalCount: 2 },
+    updatedAt: "2026-12-01T10:00:00Z",
+    review: { state: "none", reviewRequestCount: 0 },
+    mergeability: { state: "mergeable", mergeable: "MERGEABLE", mergeStateStatus: "UNSTABLE" },
+    autoMerge: false,
+    baseRefName: "main",
+    headRefName: "feat/migration-dep",
+    inMergeQueue: false,
+  });
+  await harness.behavior.callAgentTool(
+    "ariadne_report",
+    { status: "done", note: "Draft PR open", prUrl: "https://github.com/acme/app/pull/301" },
+    { threadId: task.workerThreadId },
+  );
+
+  // Manager parks task in `waiting` before verifier finishes; verifier passing must preserve `waiting`.
+  await harness.behavior.callAgentTool(
+    "ariadne_task_update",
+    { taskId: task.id, status: "waiting" },
+    { threadId: ws.ariadneThreadId },
+  );
+  const verifierThread = [...threads.values()].find((t) => t.visibility === "hidden");
+  assert.ok(verifierThread, "hidden verifier should be running");
+  await harness.behavior.callAgentTool(
+    "ariadne_verify_verdict",
+    { verdict: "pass", summary: "Diff looks clean" },
+    { threadId: verifierThread.id },
+  );
+  board = (await harness.behavior.callRpc("board", { workstream: "parked-ci" })) as typeof board;
+  assert.equal(board.tasks[0]!.status, "waiting", "verifier pass must not overwrite waiting status");
+
+  // Reconciling while parked in `waiting` or `blocked` must neither burn auto-fix retries nor escalate CI failures.
+  for (const parkedStatus of ["waiting", "blocked"] as const) {
+    await harness.behavior.callAgentTool(
+      "ariadne_task_update",
+      { taskId: task.id, status: parkedStatus },
+      { threadId: ws.ariadneThreadId },
+    );
+    const sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(
+      harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore).length,
+      0,
+      `parked (${parkedStatus}) task must not auto-fix or escalate failing CI`,
+    );
+    board = (await harness.behavior.callRpc("board", { workstream: "parked-ci" })) as typeof board;
+    assert.equal(board.tasks[0]!.reactionCounts.ci_failed ?? 0, 0);
+  }
+
+  // Move to `in-review`: attempt 1/1 auto-steers worker, then escalates once; subsequent updatedAt-only bot edits stay quiet.
+  await harness.behavior.callAgentTool(
+    "ariadne_task_update",
+    { taskId: task.id, status: "in-review" },
+    { threadId: ws.ariadneThreadId },
+  );
+  let sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+  await harness.behavior.runCli(["reconcile"]);
+  assert.ok(
+    harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBefore)
+      .some((c) => (c[0] as { threadId: string }).threadId === task.workerThreadId),
+    "in-review task auto-steers worker on first CI failure",
+  );
+
+  // Budget exhausted (1/1) -> escalates once to Ariadne.
+  sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+  await harness.behavior.runCli(["reconcile"]);
+  assert.equal(
+    harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBefore)
+      .filter((c) => (c[0] as { threadId: string }).threadId === ws.ariadneThreadId).length,
+    1,
+    "exhausted budget escalates once",
+  );
+
+  // Bot sticky-comment edits bump pr.updatedAt repeatedly -> zero duplicate escalations.
+  for (const ts of ["2026-12-01T10:05:00Z", "2026-12-01T10:10:00Z", "2026-12-01T10:15:00Z"]) {
+    prByEnv.set(task.environmentId, { ...prByEnv.get(task.environmentId)!, updatedAt: ts });
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(
+      harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore).length,
+      0,
+      `updatedAt-only bump (${ts}) must not re-escalate`,
+    );
+  }
+
+  // Checks restart (pending) and fail again -> cleared digest allows one fresh escalation.
+  prByEnv.set(task.environmentId, {
+    ...prByEnv.get(task.environmentId)!,
+    attention: "checks_pending",
+    checks: { state: "pending", passedCount: 1, failedCount: 0, pendingCount: 1, totalCount: 2 },
+    updatedAt: "2026-12-01T10:20:00Z",
+  });
+  await harness.behavior.runCli(["reconcile"]);
+  prByEnv.set(task.environmentId, {
+    ...prByEnv.get(task.environmentId)!,
+    attention: "checks_failed",
+    checks: { state: "failing", passedCount: 1, failedCount: 1, pendingCount: 0, totalCount: 2 },
+    updatedAt: "2026-12-01T10:25:00Z",
+  });
+  sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+  await harness.behavior.runCli(["reconcile"]);
+  assert.equal(
+    harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBefore)
+      .filter((c) => (c[0] as { threadId: string }).threadId === ws.ariadneThreadId).length,
+    1,
+    "new failure after pending transition escalates once",
+  );
+
+  // Park back in `waiting`, then checks turn green -> draft_green still surfaces once.
+  await harness.behavior.callAgentTool(
+    "ariadne_task_update",
+    { taskId: task.id, status: "waiting" },
+    { threadId: ws.ariadneThreadId },
+  );
+  prByEnv.set(task.environmentId, {
+    ...prByEnv.get(task.environmentId)!,
+    attention: "draft",
+    checks: { state: "passing", passedCount: 2, failedCount: 0, pendingCount: 0, totalCount: 2 },
+    updatedAt: "2026-12-01T10:30:00Z",
+  });
+  sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+  await harness.behavior.runCli(["reconcile"]);
+  assert.ok(
+    harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBefore)
+      .some((c) => (c[0] as { input: { text: string }[] }).input[0]?.text.includes("Draft PR #301 checks are passing")),
+    "parked task still surfaces draft_green when CI recovers",
+  );
+
+  await harness.lifecycle.dispose();
+});
+
 test("plugin imports only public SDK surfaces", async () => {
   const scan = await experimental_scanPublicSdkOnly(PACKAGE_ROOT, {
     allow: [

@@ -139,6 +139,7 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
   }) as typeof fetch;
 
   const openPr = await fetchGitHubPr({ owner: "acme", repo: "app", number: 10 }, "echo fake-token", fakeFetch);
+  assert.equal(openPr.headSha, "abc123");
   assert.equal(openPr.checksState, "failing");
   assert.equal(openPr.passedCount, 1);
   assert.equal(openPr.failedCount, 1);
