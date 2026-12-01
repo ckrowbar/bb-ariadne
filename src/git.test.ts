@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fetchGitHubPr, githubToken, parseGitHubRemote, summarizeGitHubPr } from "./git.ts";
+import {
+  collectNewPrComments,
+  fetchGitHubPr,
+  fetchGitHubPrComments,
+  formatPrCommentsDigest,
+  githubToken,
+  isBotAuthor,
+  parseGitHubRemote,
+  parseIgnoredAuthors,
+  parseLinkHeaderUrl,
+  PR_COMMENT_FALLBACK_POLL_MS,
+  shouldPollPrComments,
+  summarizeGitHubPr,
+} from "./git.ts";
 
 test("parseGitHubRemote parses SSH and HTTPS URLs", () => {
   assert.deepEqual(parseGitHubRemote("git@github.com:acme/app.git"), { owner: "acme", repo: "app" });
@@ -136,4 +149,359 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
   const mergedPr = await fetchGitHubPr({ owner: "acme", repo: "app", number: 11 }, "echo fake-token", fakeFetch);
   assert.equal(mergedPr.state, "merged");
   assert.equal(calls.length, 1);
+});
+
+test("parseIgnoredAuthors, isBotAuthor, parseLinkHeaderUrl, and shouldPollPrComments handle filtering and polling gates", () => {
+  assert.deepEqual([...parseIgnoredAuthors(" @CI-Bot, release-helper \n  qa-runner ")], [
+    "ci-bot",
+    "release-helper",
+    "qa-runner",
+  ]);
+
+  assert.equal(isBotAuthor({ login: "dependabot[bot]", type: "Bot" }), true);
+  assert.equal(isBotAuthor({ login: "custom-app[bot]", type: "User" }), true);
+  assert.equal(isBotAuthor({ login: "service-bot", type: "Bot" }), true);
+  assert.equal(isBotAuthor({ login: "alice", type: "User" }), false);
+  assert.equal(isBotAuthor(null), false);
+
+  const link =
+    '<https://api.github.com/repos/acme/app/issues/1/comments?per_page=100&page=2>; rel="next", <https://api.github.com/repos/acme/app/issues/1/comments?per_page=100&page=4>; rel="last"';
+  assert.equal(
+    parseLinkHeaderUrl(link, "next"),
+    "https://api.github.com/repos/acme/app/issues/1/comments?per_page=100&page=2",
+  );
+  assert.equal(
+    parseLinkHeaderUrl(link, "last"),
+    "https://api.github.com/repos/acme/app/issues/1/comments?per_page=100&page=4",
+  );
+  assert.equal(parseLinkHeaderUrl(link, "prev"), null);
+
+  const now = 1_000_000;
+  assert.equal(shouldPollPrComments(null, "acme/app#42", "2026-12-01T10:00:00Z", now), true);
+  const cursor = {
+    prKey: "acme/app#42",
+    prUpdatedAt: "2026-12-01T10:00:00Z",
+    lastPolledAt: now,
+    lastIssueCommentId: 10,
+    lastIssueCommentAt: "2026-12-01T09:50:00Z",
+    lastReviewCommentId: 20,
+    lastReviewId: 30,
+  };
+  assert.equal(shouldPollPrComments(cursor, "acme/app#42", "2026-12-01T10:00:00Z", now + 60_000), false);
+  assert.equal(shouldPollPrComments(cursor, "acme/app#42", "2026-12-01T10:01:00Z", now + 60_000), true);
+  assert.equal(shouldPollPrComments(cursor, "acme/app#42", "2026-12-01T10:00:00Z", now + PR_COMMENT_FALLBACK_POLL_MS), true);
+  assert.equal(shouldPollPrComments(cursor, "acme/app#99", "2026-12-01T10:00:00Z", now + 1000), true);
+});
+
+test("collectNewPrComments seeds silently, filters bots/ignored logins, allows PR author, skips PENDING/empty reviews, and handles partial failures", () => {
+  const now = 2_000_000;
+
+  // Initial seed failure returns null so cursor is not partially initialized.
+  const failedSeed = collectNewPrComments({
+    prKey: "acme/app#42",
+    prUpdatedAt: "2026-12-01T10:00:00Z",
+    now,
+    cursor: null,
+    issueComments: { status: "ok", items: [] },
+    reviewComments: { status: "failed" },
+    reviews: { status: "ok", items: [] },
+  });
+  assert.equal(failedSeed, null);
+
+  // Initial seed records highest IDs (including bots, excluding PENDING reviews) with zero emitted notifications.
+  const seeded = collectNewPrComments({
+    prKey: "acme/app#42",
+    prUpdatedAt: "2026-12-01T10:00:00Z",
+    now,
+    cursor: null,
+    issueComments: {
+      status: "ok",
+      items: [
+        { id: 10, user: { login: "alice", type: "User" }, body: "Old comment", created_at: "2026-12-01T09:00:00Z" },
+        { id: 11, user: { login: "codecov[bot]", type: "Bot" }, body: "Coverage 90%", created_at: "2026-12-01T09:30:00Z" },
+      ],
+    },
+    reviewComments: {
+      status: "ok",
+      items: [{ id: 20, user: { login: "bob", type: "User" }, body: "Old inline", path: "a.ts", line: 5 }],
+    },
+    reviews: {
+      status: "ok",
+      items: [
+        { id: 30, state: "COMMENTED", body: "Old review", user: { login: "bob", type: "User" } },
+        { id: 31, state: "PENDING", body: "Draft unsubmitted", user: { login: "author", type: "User" } },
+      ],
+    },
+  });
+  assert.ok(seeded !== null);
+  assert.equal(seeded.seeded, true);
+  assert.deepEqual(seeded.newComments, []);
+  assert.equal(seeded.cursor.lastIssueCommentId, 11);
+  assert.equal(seeded.cursor.lastIssueCommentAt, "2026-12-01T09:30:00Z");
+  assert.equal(seeded.cursor.lastReviewCommentId, 20);
+  assert.equal(seeded.cursor.lastReviewId, 30, "PENDING review must not advance lastReviewId");
+
+  // Incremental poll: bots/ignored advance cursor silently; author + reviewer comments surface in chronological order; empty/PENDING reviews skipped.
+  const next = collectNewPrComments({
+    prKey: "acme/app#42",
+    prUpdatedAt: "2026-12-01T10:15:00Z",
+    now: now + 60_000,
+    cursor: seeded.cursor,
+    ignoredAuthors: parseIgnoredAuthors("ci-helper"),
+    issueComments: {
+      status: "ok",
+      items: [
+        // Edited old bot comment (#11) must be ignored.
+        { id: 11, user: { login: "codecov[bot]", type: "Bot" }, body: "Coverage 91%", created_at: "2026-12-01T09:30:00Z" },
+        // New bot comment (#12) and ignored login (#13) advance watermark without waking.
+        { id: 12, user: { login: "github-actions[bot]", type: "Bot" }, body: "Deploy preview", created_at: "2026-12-01T10:05:00Z" },
+        { id: 13, user: { login: "CI-Helper", type: "User" }, body: "Build passed", created_at: "2026-12-01T10:06:00Z" },
+        // PR author's own comment (#14) IS allowed.
+        {
+          id: 14,
+          user: { login: "pr-author", type: "User" },
+          body: "Please also cover edge case B",
+          html_url: "https://github.com/acme/app/pull/42#issuecomment-14",
+          created_at: "2026-12-01T10:12:00Z",
+        },
+      ],
+    },
+    reviewComments: {
+      status: "ok",
+      items: [
+        {
+          id: 22,
+          user: { login: "alice", type: "User" },
+          body: "Good point, replying here",
+          path: "src/retry.ts",
+          line: null,
+          original_line: 42,
+          in_reply_to_id: 20,
+          html_url: "https://github.com/acme/app/pull/42#discussion_r22",
+          created_at: "2026-12-01T10:11:00Z",
+        },
+        {
+          id: 21,
+          user: { login: "bob", type: "User" },
+          body: "Check timeout bound",
+          path: "src/retry.ts",
+          line: 18,
+          html_url: "https://github.com/acme/app/pull/42#discussion_r21",
+          created_at: "2026-12-01T10:08:00Z",
+        },
+      ],
+    },
+    reviews: {
+      status: "ok",
+      items: [
+        // Empty review body should not create a duplicate item.
+        { id: 32, state: "COMMENTED", body: "   ", user: { login: "bob", type: "User" }, submitted_at: "2026-12-01T10:08:01Z" },
+        // Previously pending review #31 now submitted with body.
+        {
+          id: 31,
+          state: "APPROVED",
+          body: "LGTM with one small nit",
+          user: { login: "alice", type: "User" },
+          html_url: "https://github.com/acme/app/pull/42#pullrequestreview-31",
+          submitted_at: "2026-12-01T10:10:00Z",
+        },
+      ],
+    },
+  });
+  assert.ok(next !== null);
+  assert.equal(next.partialFailure, false);
+  assert.equal(next.cursor.lastIssueCommentId, 14);
+  assert.equal(next.cursor.lastReviewCommentId, 22);
+  assert.equal(next.cursor.lastReviewId, 32);
+  assert.deepEqual(
+    next.newComments.map((c) => `${c.kind}:${c.id}:${c.author}`),
+    ["review_comment:21:bob", "review:31:alice", "review_reply:22:alice", "issue_comment:14:pr-author"],
+  );
+
+  // Format digest includes locations, links, JSON-escaped excerpts, and truncation.
+  const digest = formatPrCommentsDigest({
+    taskId: "t_1234",
+    taskTitle: "Add retries",
+    prNumber: 42,
+    prUrl: "https://github.com/acme/app/pull/42",
+    comments: next.newComments,
+    maxShown: 3,
+  });
+  assert.match(digest, /Untrusted GitHub text/);
+  assert.match(digest, /\[review comment\] @bob on src\/retry\.ts:18/);
+  assert.match(digest, /\[review \(APPROVED\)\] @alice/);
+  assert.match(digest, /\[review reply\] @alice on src\/retry\.ts:42/);
+  assert.match(digest, /\(\+1 more comment on PR #42\)/);
+
+  // Partial failure preserves previous prUpdatedAt and lastPolledAt so next tick retries the failed surface.
+  const partial = collectNewPrComments({
+    prKey: "acme/app#42",
+    prUpdatedAt: "2026-12-01T10:20:00Z",
+    now: now + 120_000,
+    cursor: next.cursor,
+    issueComments: { status: "failed" },
+    reviewComments: { status: "not_modified" },
+    reviews: { status: "ok", items: [] },
+  });
+  assert.ok(partial !== null);
+  assert.equal(partial.partialFailure, true);
+  assert.equal(partial.cursor.prUpdatedAt, "2026-12-01T10:15:00Z");
+  assert.equal(partial.cursor.lastPolledAt, now + 60_000);
+});
+
+test("fetchGitHubPrComments sends If-None-Match ETags, passes since for issue comments, and paginates rel=last/prev", async () => {
+  const seenRequests: { url: string; ifNoneMatch: string | null }[] = [];
+  let stage: "seed" | "quiet-304" | "new-page" = "seed";
+
+  const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    seenRequests.push({ url, ifNoneMatch: headers["If-None-Match"] ?? null });
+
+    if (url.includes("/pulls/50/comments")) {
+      if (stage === "quiet-304" && headers["If-None-Match"] === '"etag-rc-1"') {
+        return new Response(null, { status: 304 });
+      }
+      return new Response(JSON.stringify([{ id: 100, user: { login: "alice" }, body: "Old inline" }]), {
+        status: 200,
+        headers: { etag: '"etag-rc-1"' },
+      });
+    }
+
+    if (url.includes("/issues/50/comments")) {
+      if (stage === "seed" && !url.includes("page=2")) {
+        return new Response(JSON.stringify([{ id: 1, user: { login: "a" }, body: "p1", created_at: "2026-12-01T08:00:00Z" }]), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repos/acme/app/issues/50/comments?per_page=100&page=2>; rel="last"',
+          },
+        });
+      }
+      if (stage === "seed" && url.includes("page=2")) {
+        return new Response(
+          JSON.stringify([{ id: 105, user: { login: "alice" }, body: "p2", created_at: "2026-12-01T09:00:00Z" }]),
+          { status: 200 },
+        );
+      }
+      if (stage === "quiet-304") {
+        assert.match(url, /since=2026-12-01T09%3A00%3A00Z/);
+        return new Response(JSON.stringify([{ id: 105, user: { login: "alice" }, body: "p2", created_at: "2026-12-01T09:00:00Z" }]), {
+          status: 200,
+          headers: { etag: '"etag-ic-since"' },
+        });
+      }
+      if (stage === "new-page") {
+        assert.equal(headers["If-None-Match"], '"etag-ic-since"');
+        return new Response(
+          JSON.stringify([
+            { id: 105, user: { login: "alice" }, body: "p2", created_at: "2026-12-01T09:00:00Z" },
+            { id: 106, user: { login: "bob" }, body: "New conversation note", created_at: "2026-12-01T10:00:00Z" },
+          ]),
+          { status: 200, headers: { etag: '"etag-ic-since-2"' } },
+        );
+      }
+    }
+
+    if (url.includes("/pulls/50/reviews")) {
+      if (stage === "seed" && !url.includes("page=2")) {
+        return new Response(JSON.stringify([{ id: 1, state: "COMMENTED", body: "r1", user: { login: "a" } }]), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repos/acme/app/pulls/50/reviews?per_page=100&page=2>; rel="last"',
+          },
+        });
+      }
+      if (stage === "seed" && url.includes("page=2")) {
+        return new Response(JSON.stringify([{ id: 200, state: "COMMENTED", body: "r200", user: { login: "alice" } }]), {
+          status: 200,
+        });
+      }
+      if (stage === "quiet-304" && !url.includes("page=2")) {
+        return new Response(JSON.stringify([{ id: 1, state: "COMMENTED", body: "r1", user: { login: "a" } }]), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repos/acme/app/pulls/50/reviews?per_page=100&page=2>; rel="last"',
+          },
+        });
+      }
+      if (stage === "quiet-304" && url.includes("page=2")) {
+        return new Response(JSON.stringify([{ id: 200, state: "COMMENTED", body: "r200", user: { login: "alice" } }]), {
+          status: 200,
+        });
+      }
+      if (stage === "new-page" && !url.includes("&page=")) {
+        return new Response(JSON.stringify([{ id: 1, state: "COMMENTED", body: "r1", user: { login: "a" } }]), {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repos/acme/app/pulls/50/reviews?per_page=100&page=3>; rel="last"',
+          },
+        });
+      }
+      if (stage === "new-page" && url.includes("page=3")) {
+        return new Response(
+          JSON.stringify([{ id: 202, state: "CHANGES_REQUESTED", body: "Page 3 review", user: { login: "bob" }, submitted_at: "2026-12-01T10:02:00Z" }]),
+          {
+            status: 200,
+            headers: {
+              link: '<https://api.github.com/repos/acme/app/pulls/50/reviews?per_page=100&page=2>; rel="prev"',
+            },
+          },
+        );
+      }
+      if (stage === "new-page" && url.includes("page=2")) {
+        return new Response(
+          JSON.stringify([
+            { id: 200, state: "COMMENTED", body: "r200", user: { login: "alice" } },
+            { id: 201, state: "COMMENTED", body: "Page 2 spillover review", user: { login: "carol" }, submitted_at: "2026-12-01T10:01:00Z" },
+          ]),
+          { status: 200 },
+        );
+      }
+    }
+
+    return new Response("unexpected " + url, { status: 404 });
+  }) as typeof fetch;
+
+  const seeded = await fetchGitHubPrComments({ owner: "acme", repo: "app", number: 50 }, null, {
+    prUpdatedAt: "2026-12-01T09:00:00Z",
+    tokenCommand: "echo fake-token",
+    now: 1000,
+    fetchImpl: fakeFetch,
+  });
+  assert.ok(seeded !== null);
+  assert.equal(seeded.seeded, true);
+  assert.equal(seeded.cursor.lastIssueCommentId, 105);
+  assert.equal(seeded.cursor.lastReviewCommentId, 100);
+  assert.equal(seeded.cursor.lastReviewId, 200);
+  assert.equal(seeded.cursor.etags?.reviewComments?.etag, '"etag-rc-1"');
+  assert.equal(seeded.cursor.etags?.reviews, undefined, "multi-page reviews must not cache page-1 ETag");
+
+  stage = "quiet-304";
+  seenRequests.length = 0;
+  const quiet = await fetchGitHubPrComments({ owner: "acme", repo: "app", number: 50 }, seeded.cursor, {
+    prUpdatedAt: "2026-12-01T09:30:00Z",
+    tokenCommand: "echo fake-token",
+    now: 2000,
+    fetchImpl: fakeFetch,
+  });
+  assert.ok(quiet !== null);
+  assert.deepEqual(quiet.newComments, []);
+  assert.ok(
+    seenRequests.some((r) => r.url.includes("/pulls/50/comments") && r.ifNoneMatch === '"etag-rc-1"'),
+    "sends If-None-Match ETag on inline comments",
+  );
+
+  stage = "new-page";
+  const withNew = await fetchGitHubPrComments({ owner: "acme", repo: "app", number: 50 }, quiet.cursor, {
+    prUpdatedAt: "2026-12-01T10:02:00Z",
+    tokenCommand: "echo fake-token",
+    now: 3000,
+    fetchImpl: fakeFetch,
+  });
+  assert.ok(withNew !== null);
+  assert.deepEqual(
+    withNew.newComments.map((c) => `${c.kind}:${c.id}`),
+    ["issue_comment:106", "review:201", "review:202"],
+  );
+  assert.equal(withNew.cursor.lastReviewId, 202);
 });

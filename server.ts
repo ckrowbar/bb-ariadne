@@ -47,10 +47,15 @@ import {
   defaultBranch,
   deleteBranch,
   fetchGitHubPr,
+  fetchGitHubPrComments,
+  formatPrCommentsDigest,
   originUrl,
   parseGitHubRemote,
+  parseIgnoredAuthors,
+  type PrCommentCursor,
   refreshBase,
   runCheckCommand,
+  shouldPollPrComments,
   worktreeDirt,
 } from "./src/git.ts";
 import { ariadneInstructions, MEMORY_INSTRUCTIONS, verifierInstructions, workerInstructions } from "./src/instructions.ts";
@@ -230,6 +235,20 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Auto-address requested PR changes",
       description: "When enabled, automatically steer the worker on changes_requested instead of only notifying Ariadne.",
       default: false,
+    },
+    notifyPrComments: {
+      type: "boolean",
+      label: "Wake Ariadne on new PR comments",
+      description:
+        "Notify Ariadne when new non-bot review comments, conversation comments, or review summaries arrive on open task PRs.",
+      default: true,
+    },
+    ignoredCommentAuthors: {
+      type: "string",
+      label: "Ignored PR comment authors",
+      description:
+        "Comma-separated GitHub logins (in addition to Bot accounts) whose PR comments will not wake Ariadne.",
+      default: "",
     },
     maxReactionRetries: {
       type: "number",
@@ -1634,6 +1653,36 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     return promise;
   }
 
+  function parsePrCommentCursor(raw: string | null): PrCommentCursor | null {
+    if (raw === null) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<PrCommentCursor>;
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        typeof parsed.prKey !== "string" ||
+        typeof parsed.lastPolledAt !== "number" ||
+        typeof parsed.lastIssueCommentId !== "number" ||
+        typeof parsed.lastReviewCommentId !== "number" ||
+        typeof parsed.lastReviewId !== "number"
+      ) {
+        return null;
+      }
+      return {
+        prKey: parsed.prKey,
+        prUpdatedAt: typeof parsed.prUpdatedAt === "string" ? parsed.prUpdatedAt : null,
+        lastPolledAt: parsed.lastPolledAt,
+        lastIssueCommentId: parsed.lastIssueCommentId,
+        lastIssueCommentAt: typeof parsed.lastIssueCommentAt === "string" ? parsed.lastIssueCommentAt : null,
+        lastReviewCommentId: parsed.lastReviewCommentId,
+        lastReviewId: parsed.lastReviewId,
+        etags: typeof parsed.etags === "object" && parsed.etags !== null ? parsed.etags : undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async function resolveTaskPr(
     task: Task,
     env: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null,
@@ -2068,7 +2117,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
 
         const latestTask = store.task(task.id)!;
         const decision = decidePrReaction(latestTask, pr, workerBusy, policy);
-        if (decision.kind === "none") continue;
+        let workerAutoSteeredForReview = false;
 
         if (decision.kind === "mark-done") {
           store.updateTask(task.id, { status: "done" });
@@ -2082,36 +2131,31 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         }
 
         if (decision.kind === "auto-fix-ci") {
-          if (!store.digestChanged(`react:${task.id}`, decision.signature)) continue;
-          store.bumpReaction(task.id, decision.reactionKey);
-          store.event("reaction-ci-fix", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
-          const msg = `${ORCHESTRATOR_PREFIX} Automatic CI recovery (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has ${pr.checks.failed} failing check(s). Inspect the failing checks, fix the root cause (do not mask flaky infra failures; report blocked if it is pure CI infra), verify locally, push, and call ariadne_report.`;
-          await steerOrRotateTask(latestTask, msg, "fix-ci", "orchestrator");
-          changed = true;
-          continue;
-        }
-
-        if (decision.kind === "auto-rebase") {
-          if (!store.digestChanged(`react:${task.id}`, decision.signature)) continue;
-          store.bumpReaction(task.id, decision.reactionKey);
-          store.event("reaction-rebase", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
-          const msg = `${ORCHESTRATOR_PREFIX} Automatic conflict recovery (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has merge conflicts with its base branch. Merge or rebase onto the latest base branch, resolve conflicts carefully, run tests, push, and call ariadne_report.`;
-          await steerOrRotateTask(latestTask, msg, "rebase", "orchestrator");
-          changed = true;
-          continue;
-        }
-
-        if (decision.kind === "auto-review-feedback") {
-          if (!store.digestChanged(`react:${task.id}`, decision.signature)) continue;
-          store.bumpReaction(task.id, decision.reactionKey);
-          store.event("reaction-review", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
-          const msg = `${ORCHESTRATOR_PREFIX} Automatic review follow-up (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has changes requested. Read the review comments, address code feedback cleanly, run tests, push (do not post external PR comments without approval), and report a summary via ariadne_report.`;
-          await steerOrRotateTask(latestTask, msg, "review-feedback", "orchestrator");
-          changed = true;
-          continue;
-        }
-
-        if (decision.kind === "escalate") {
+          if (store.digestChanged(`react:${task.id}`, decision.signature)) {
+            store.bumpReaction(task.id, decision.reactionKey);
+            store.event("reaction-ci-fix", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
+            const msg = `${ORCHESTRATOR_PREFIX} Automatic CI recovery (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has ${pr.checks.failed} failing check(s). Inspect the failing checks, fix the root cause (do not mask flaky infra failures; report blocked if it is pure CI infra), verify locally, push, and call ariadne_report.`;
+            await steerOrRotateTask(latestTask, msg, "fix-ci", "orchestrator");
+            changed = true;
+          }
+        } else if (decision.kind === "auto-rebase") {
+          if (store.digestChanged(`react:${task.id}`, decision.signature)) {
+            store.bumpReaction(task.id, decision.reactionKey);
+            store.event("reaction-rebase", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
+            const msg = `${ORCHESTRATOR_PREFIX} Automatic conflict recovery (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has merge conflicts with its base branch. Merge or rebase onto the latest base branch, resolve conflicts carefully, run tests, push, and call ariadne_report.`;
+            await steerOrRotateTask(latestTask, msg, "rebase", "orchestrator");
+            changed = true;
+          }
+        } else if (decision.kind === "auto-review-feedback") {
+          if (store.digestChanged(`react:${task.id}`, decision.signature)) {
+            store.bumpReaction(task.id, decision.reactionKey);
+            store.event("reaction-review", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
+            const msg = `${ORCHESTRATOR_PREFIX} Automatic review follow-up (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has changes requested. Read the review comments, address code feedback cleanly, run tests, push (do not post external PR comments without approval), and report a summary via ariadne_report.`;
+            await steerOrRotateTask(latestTask, msg, "review-feedback", "orchestrator");
+            workerAutoSteeredForReview = true;
+            changed = true;
+          }
+        } else if (decision.kind === "escalate") {
           if (store.digestChanged(`pr:${task.id}`, decision.signature)) {
             const isPositive =
               decision.signature.startsWith("ready_to_merge:") || decision.signature.startsWith("draft_green:");
@@ -2119,6 +2163,53 @@ Verify each finding against the original task contract, fix real bugs, re-run te
               ? ""
               : " If this reflects a repeatable pattern, consider updating bb memory, AGENTS.md, or recommending a workflow change.";
             add(task.workstream, `${task.id} (${task.title}): ${decision.reason}${suffix}`);
+          }
+        }
+
+        if (config.notifyPrComments && pr.state !== "merged" && pr.state !== "closed") {
+          const ref = parsePrTarget(pr.url);
+          if (ref !== null) {
+            const prKey = `${ref.owner}/${ref.repo}#${ref.number}`;
+            const cursorKey = `pr-comments:${task.id}`;
+            const cursor = parsePrCommentCursor(store.digestValue(cursorKey));
+            const now = Date.now();
+            if (shouldPollPrComments(cursor, prKey, pr.updatedAt ?? null, now)) {
+              try {
+                const ignoredAuthors = parseIgnoredAuthors(config.ignoredCommentAuthors);
+                const result = await fetchGitHubPrComments(ref, cursor, {
+                  prUpdatedAt: pr.updatedAt ?? null,
+                  tokenCommand: config.githubTokenCommand,
+                  ignoredAuthors,
+                  now,
+                });
+                if (result !== null) {
+                  store.digestChanged(cursorKey, JSON.stringify(result.cursor));
+                  if (result.newComments.length > 0) {
+                    const authors = [...new Set(result.newComments.map((c) => `@${c.author}`))].slice(0, 4).join(", ");
+                    store.event(
+                      "pr-comments",
+                      `PR #${pr.number}: ${result.newComments.length} new comment(s) from ${authors}`,
+                      task.workstream,
+                      task.id,
+                    );
+                    add(
+                      task.workstream,
+                      formatPrCommentsDigest({
+                        taskId: task.id,
+                        taskTitle: task.title,
+                        prNumber: pr.number,
+                        prUrl: pr.url,
+                        comments: result.newComments,
+                        workerAutoSteeredForReview,
+                      }),
+                    );
+                    changed = true;
+                  }
+                }
+              } catch (error) {
+                bb.log.warn(`PR comment poll for ${task.id} (${prKey}) failed: ${String(error)}`);
+              }
+            }
           }
         }
       } catch (error) {
@@ -2694,6 +2785,8 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           autoReactCi: z.boolean().optional(),
           autoReactConflicts: z.boolean().optional(),
           autoReactReviews: z.boolean().optional(),
+          notifyPrComments: z.boolean().optional(),
+          ignoredCommentAuthors: z.string().max(500).optional(),
           maxReactionRetries: z.number().int().min(0).max(10).optional(),
           verifyByDefault: z.boolean().optional(),
           maxVerifyRetries: z.number().int().min(0).max(10).optional(),
@@ -2722,7 +2815,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             `Context: ${tokens !== null ? `${tokens.toLocaleString()} tokens` : "unknown"} (auto-compact at ${config.managerCompactTokens.toLocaleString()})`,
             `Workstream worker defaults: ${JSON.stringify(store.workerExecution(ws))}`,
             `Links: ${store.links(ws).join(", ") || "none"}`,
-            `Orchestrator config: reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), workerRotateTokens=${config.workerRotateTokens}`,
+            `Orchestrator config: reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), notifyPrComments=${config.notifyPrComments}, workerRotateTokens=${config.workerRotateTokens}`,
           ];
           return lines.join("\n");
         }
