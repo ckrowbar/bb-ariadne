@@ -17,7 +17,12 @@ function formatTokens(tokens: number | null): string | null {
  */
 export function boardRow(t: Task, mention: boolean, extras?: BoardRowExtras): string {
   const worker = t.workerThreadId === null ? "-" : mention ? `@thread:${t.workerThreadId}` : t.workerThreadId;
-  const pr = t.pr === null ? (t.prUrl ?? "no PR") : `PR #${t.pr.number} ${t.pr.state}, checks ${t.pr.checks.state} ${t.pr.url}`;
+  const pr =
+    t.pr === null
+      ? (t.prUrl ?? "no PR")
+      : t.pr.state === "merged" || t.pr.state === "closed"
+        ? `PR #${t.pr.number} ${t.pr.state} ${t.pr.url}`
+        : `PR #${t.pr.number} ${t.pr.state}, checks ${t.pr.checks.state} ${t.pr.url}`;
   const tags: string[] = [t.status];
   if (t.harvested) tags.push("harvested");
   const activeWatches = extras?.watches?.filter((w) => w.status === "active") ?? [];

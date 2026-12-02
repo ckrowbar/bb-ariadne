@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   collectNewPrComments,
@@ -7,10 +10,15 @@ import {
   formatPrCommentsDigest,
   githubToken,
   isBotAuthor,
+  isExistingLocalDir,
+  isIgnoredCiCheck,
+  isSlashCommandComment,
   parseGitHubRemote,
   parseIgnoredAuthors,
+  parseIgnoredCiChecks,
   parseLinkHeaderUrl,
   PR_COMMENT_FALLBACK_POLL_MS,
+  runCheckCommand,
   shouldPollPrComments,
   summarizeGitHubPr,
 } from "./git.ts";
@@ -723,4 +731,243 @@ test("fetchGitHubPrComments sends If-None-Match ETags, passes since for issue co
     ["issue_comment:106", "review:201", "review:202"],
   );
   assert.equal(withNew.cursor.lastReviewId, 202);
+});
+
+test("parseIgnoredCiChecks and summarizeGitHubPr filter configured checks and draft-only rules", () => {
+  const rules = parseIgnoredCiChecks("docs-approval, ci/manual-*, draft:merge-gate");
+  assert.equal(rules.length, 3);
+  assert.equal(isIgnoredCiCheck("Docs-Approval", false, rules), true);
+  assert.equal(isIgnoredCiCheck("ci/manual-signoff", false, rules), true);
+  assert.equal(isIgnoredCiCheck("merge-gate", true, rules), true);
+  assert.equal(isIgnoredCiCheck("merge-gate", false, rules), false);
+  assert.equal(isIgnoredCiCheck("unit-tests", true, rules), false);
+
+  const checkRuns = [
+    { id: 1, name: "unit-tests", status: "completed", conclusion: "success" },
+    { id: 2, name: "merge-gate", status: "completed", conclusion: "failure" },
+  ];
+  const commitStatuses = [
+    { id: 10, context: "docs-approval", state: "failure" },
+    { id: 11, context: "ci/manual-qa", state: "pending" },
+  ];
+
+  // Draft PR: all failing/pending gates match rules -> clean passing rollup + author propagated.
+  const draftSummary = summarizeGitHubPr(
+    {
+      number: 71,
+      title: "Draft docs update",
+      html_url: "https://github.com/acme/docs/pull/71",
+      state: "open",
+      draft: true,
+      user: { login: "alice", type: "User" },
+      head: { sha: "abc123" },
+    },
+    checkRuns,
+    commitStatuses,
+    [],
+    { ignoredCiChecks: rules },
+  );
+  assert.equal(draftSummary.checksState, "passing");
+  assert.equal(draftSummary.passedCount, 1);
+  assert.equal(draftSummary.failedCount, 0);
+  assert.equal(draftSummary.pendingCount, 0);
+  assert.deepEqual(draftSummary.failedNames, []);
+  assert.deepEqual(draftSummary.pendingNames, []);
+  assert.equal(draftSummary.author, "alice");
+
+  // Ready PR: draft:merge-gate is no longer ignored, while docs-approval and ci/manual-qa stay ignored.
+  const readySummary = summarizeGitHubPr(
+    {
+      number: 71,
+      title: "Ready docs update",
+      html_url: "https://github.com/acme/docs/pull/71",
+      state: "open",
+      draft: false,
+      user: { login: "alice", type: "User" },
+      head: { sha: "abc123" },
+    },
+    checkRuns,
+    commitStatuses,
+    [],
+    { ignoredCiChecks: rules },
+  );
+  assert.equal(readySummary.checksState, "failing");
+  assert.equal(readySummary.failedCount, 1);
+  assert.equal(readySummary.pendingCount, 0);
+  assert.deepEqual(readySummary.failedNames, ["merge-gate"]);
+});
+
+test("isSlashCommandComment distinguishes bot slash commands from human prose and file paths", () => {
+  for (const cmd of [
+    "/merge",
+    "/merge -c",
+    "/merge --squash",
+    "/review",
+    "/retest",
+    "/cc @alice @bob",
+    "/deploy staging",
+    "/merge -p 1 #42",
+    "/merge\n/approve",
+  ]) {
+    assert.equal(isSlashCommandComment(cmd), true, `expected slash command: ${cmd}`);
+  }
+
+  for (const prose of [
+    "",
+    "   ",
+    "Looks good! /merge",
+    "/merge?",
+    "/merge please hold until QA signs off on staging",
+    "/etc/hosts has the wrong entry",
+    "/api/v1/users returns 500",
+    "/merge -c\nWait, please check the error handling first.",
+  ]) {
+    assert.equal(isSlashCommandComment(prose), false, `expected non-slash comment: ${prose}`);
+  }
+});
+
+test("collectNewPrComments and fetchGitHubPrComments filter slash commands and optionally PR author comments", async () => {
+  const now = Date.parse("2026-12-01T10:00:00Z");
+  const baseCursor = {
+    prKey: "acme/app#80",
+    prAuthor: "alice",
+    prUpdatedAt: "2026-12-01T09:00:00Z",
+    lastPolledAt: now,
+    lastIssueCommentId: 10,
+    lastIssueCommentAt: "2026-12-01T09:00:00Z",
+    lastReviewCommentId: 20,
+    lastReviewId: 30,
+  };
+
+  // Default: slash-command issue comments are skipped, while PR author prose and inline comments pass through.
+  const defaultPoll = collectNewPrComments({
+    prKey: "acme/app#80",
+    prUpdatedAt: "2026-12-01T10:10:00Z",
+    now: now + 60_000,
+    cursor: baseCursor,
+    issueComments: {
+      status: "ok",
+      items: [
+        { id: 11, user: { login: "alice", type: "User" }, body: "/merge -c", created_at: "2026-12-01T10:01:00Z" },
+        { id: 12, user: { login: "bob", type: "User" }, body: "/review", created_at: "2026-12-01T10:02:00Z" },
+        { id: 13, user: { login: "alice", type: "User" }, body: "Please add another test", created_at: "2026-12-01T10:03:00Z" },
+      ],
+    },
+    reviewComments: {
+      status: "ok",
+      items: [
+        { id: 21, user: { login: "bob", type: "User" }, body: "/review", path: "src/a.ts", line: 4, created_at: "2026-12-01T10:04:00Z" },
+      ],
+    },
+    reviews: { status: "ok", items: [] },
+  });
+  assert.ok(defaultPoll !== null);
+  assert.equal(defaultPoll.cursor.lastIssueCommentId, 13, "cursor advances past filtered slash commands");
+  assert.deepEqual(
+    defaultPoll.newComments.map((c) => `${c.kind}:${c.id}:${c.author}`),
+    ["issue_comment:13:alice", "review_comment:21:bob"],
+  );
+
+  // With ignorePrAuthorComments=true and ignoreSlashCommandComments=false: PR author filtered on all surfaces, bob's /review kept.
+  const authorFiltered = collectNewPrComments({
+    prKey: "acme/app#80",
+    prUpdatedAt: "2026-12-01T10:10:00Z",
+    now: now + 60_000,
+    cursor: baseCursor,
+    ignorePrAuthorComments: true,
+    ignoreSlashCommandComments: false,
+    issueComments: {
+      status: "ok",
+      items: [
+        { id: 11, user: { login: "ALICE", type: "User" }, body: "Self note", created_at: "2026-12-01T10:01:00Z" },
+        { id: 12, user: { login: "bob", type: "User" }, body: "/review", created_at: "2026-12-01T10:02:00Z" },
+      ],
+    },
+    reviewComments: {
+      status: "ok",
+      items: [
+        { id: 21, user: { login: "alice", type: "User" }, body: "Self inline note", path: "src/a.ts", line: 4, created_at: "2026-12-01T10:03:00Z" },
+      ],
+    },
+    reviews: {
+      status: "ok",
+      items: [{ id: 31, state: "COMMENTED", body: "Self review summary", user: { login: "alice", type: "User" } }],
+    },
+  });
+  assert.ok(authorFiltered !== null);
+  assert.equal(authorFiltered.cursor.lastIssueCommentId, 12);
+  assert.equal(authorFiltered.cursor.lastReviewCommentId, 21);
+  assert.equal(authorFiltered.cursor.lastReviewId, 31);
+  assert.deepEqual(
+    authorFiltered.newComments.map((c) => `${c.kind}:${c.id}:${c.author}`),
+    ["issue_comment:12:bob"],
+  );
+
+  // fetchGitHubPrComments resolves prAuthor once via /pulls/:n when ignorePrAuthorComments=true and caches it in cursor.
+  let prMetaFetches = 0;
+  let stage: "seed" | "poll" = "seed";
+  const fakeFetch = (async (input: string | URL) => {
+    const url = String(input);
+    if (url.endsWith("/pulls/81")) {
+      prMetaFetches++;
+      return new Response(JSON.stringify({ number: 81, html_url: "https://github.com/acme/app/pull/81", state: "open", user: { login: "pr-owner" } }), { status: 200 });
+    }
+    if (url.includes("/issues/81/comments")) {
+      const items =
+        stage === "seed"
+          ? [{ id: 1, user: { login: "bob" }, body: "seed", created_at: "2026-12-01T09:00:00Z" }]
+          : [
+              { id: 1, user: { login: "bob" }, body: "seed", created_at: "2026-12-01T09:00:00Z" },
+              { id: 2, user: { login: "pr-owner" }, body: "My own follow-up", created_at: "2026-12-01T10:01:00Z" },
+              { id: 3, user: { login: "carol" }, body: "Looks solid", created_at: "2026-12-01T10:02:00Z" },
+            ];
+      return new Response(JSON.stringify(items), { status: 200 });
+    }
+    return new Response("[]", { status: 200 });
+  }) as typeof fetch;
+
+  const seeded = await fetchGitHubPrComments({ owner: "acme", repo: "app", number: 81 }, null, {
+    prUpdatedAt: "2026-12-01T09:00:00Z",
+    tokenCommand: "echo tok",
+    ignorePrAuthorComments: true,
+    now: 1000,
+    fetchImpl: fakeFetch,
+  });
+  assert.ok(seeded !== null);
+  assert.equal(prMetaFetches, 1);
+  assert.equal(seeded.cursor.prAuthor, "pr-owner");
+
+  stage = "poll";
+  const polled = await fetchGitHubPrComments({ owner: "acme", repo: "app", number: 81 }, seeded.cursor, {
+    prUpdatedAt: "2026-12-01T10:02:00Z",
+    tokenCommand: "echo tok",
+    ignorePrAuthorComments: true,
+    now: 2000,
+    fetchImpl: fakeFetch,
+  });
+  assert.ok(polled !== null);
+  assert.equal(prMetaFetches, 1, "subsequent poll reuses cached cursor.prAuthor without extra /pulls/:n fetch");
+  assert.deepEqual(
+    polled.newComments.map((c) => `${c.id}:${c.author}`),
+    ["3:carol"],
+  );
+});
+
+test("runCheckCommand falls back to an existing local directory when cwd is remote or missing", async () => {
+  const missingDir = join(tmpdir(), `ariadne-missing-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  assert.equal(await isExistingLocalDir(missingDir), false);
+
+  const fallbackDir = mkdtempSync(join(tmpdir(), "ariadne-cmd-fallback-"));
+  try {
+    const res = await runCheckCommand(missingDir, "pwd", 5_000, [fallbackDir]);
+    assert.equal(res.ok, true, `expected fallback command to succeed, got: ${res.output}`);
+    assert.equal(res.output, fallbackDir);
+
+    // Even if every supplied cwd is missing, falls back cleanly without ENOENT.
+    const res2 = await runCheckCommand(missingDir, "printf ok", 5_000, [`${missingDir}/nested`]);
+    assert.equal(res2.ok, true, `expected process.cwd/tmpdir fallback to succeed, got: ${res2.output}`);
+    assert.equal(res2.output, "ok");
+  } finally {
+    rmSync(fallbackDir, { recursive: true, force: true });
+  }
 });

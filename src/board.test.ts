@@ -110,3 +110,25 @@ test("rows surface dependencies, watches, context tokens and multiple runs", () 
     assert.ok(row.includes(part), `expected ${part} in ${row}`);
   }
 });
+
+test("merged and closed PR rows omit stale checks state", () => {
+  const merged = boardRow(
+    {
+      ...task,
+      pr: { ...task.pr!, state: "merged", checks: { state: "pending", passed: 2, failed: 0, pending: 1 } },
+    },
+    false,
+  );
+  assert.ok(merged.includes("PR #7 merged https://github.com/o/r/pull/7"), merged);
+  assert.ok(!merged.includes("checks pending"), merged);
+
+  const closed = boardRow(
+    {
+      ...task,
+      pr: { ...task.pr!, state: "closed", checks: { state: "failing", passed: 1, failed: 1, pending: 0 } },
+    },
+    false,
+  );
+  assert.ok(closed.includes("PR #7 closed https://github.com/o/r/pull/7"), closed);
+  assert.ok(!closed.includes("checks failing"), closed);
+});

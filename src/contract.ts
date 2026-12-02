@@ -70,6 +70,7 @@ const prSchema = z.object({
     failedNames: z.array(z.string()).optional(),
   }),
   updatedAt: z.string().nullable().optional(),
+  author: z.string().nullable().optional(),
   reviewState: z.string().nullable().optional(),
   mergeableState: z.string().nullable().optional(),
 });

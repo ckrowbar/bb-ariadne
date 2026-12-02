@@ -21,6 +21,7 @@ export interface ExternalPrState {
   pendingNames?: string[];
   failedNames?: string[];
   updatedAt?: string | null;
+  author?: string | null;
   reviewState?: string | null;
   mergeableState?: string | null;
 }
@@ -63,6 +64,7 @@ export function externalPrToSummary(pr: ExternalPrState): PrSummary {
       ...(pr.failedNames && pr.failedNames.length > 0 ? { failedNames: pr.failedNames } : {}),
     },
     updatedAt: pr.updatedAt ?? null,
+    author: pr.author ?? null,
     reviewState: pr.reviewState ?? null,
     mergeableState: pr.mergeableState ?? null,
   };
