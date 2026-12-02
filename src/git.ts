@@ -14,6 +14,8 @@ import type { ExternalPrState, GitHubPrRef } from "./watches.ts";
 
 const run = promisify(execFile);
 const VALID_ORG_RE = /^[A-Za-z0-9._-]+$/;
+const GITHUB_API_ORIGIN = "https://api.github.com";
+const MAX_CHECK_PAGES = 10;
 
 async function git(repoPath: string, args: string[], env?: NodeJS.ProcessEnv, timeoutMs = 120_000) {
   const { stdout } = await run("git", ["-C", repoPath, ...args], {
@@ -156,8 +158,11 @@ export interface GitHubCheckRunPayload {
 }
 
 export interface GitHubCommitStatusPayload {
+  id?: number;
   context?: string;
   state?: string;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface GitHubCommentUser {
@@ -242,11 +247,31 @@ export interface PrCommentPollResult {
   partialFailure: boolean;
 }
 
+function parseStatusTimestamp(status: GitHubCommitStatusPayload): number | null {
+  const raw = status.updated_at || status.created_at;
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isNewerCommitStatus(candidate: GitHubCommitStatusPayload, prev: GitHubCommitStatusPayload): boolean {
+  const candTime = parseStatusTimestamp(candidate);
+  const prevTime = parseStatusTimestamp(prev);
+  if (candTime !== null && prevTime !== null) {
+    if (candTime !== prevTime) return candTime > prevTime;
+    return (candidate.id ?? 0) >= (prev.id ?? 0);
+  }
+  if (candTime !== null) return true;
+  if (prevTime !== null) return false;
+  return (candidate.id ?? 0) >= (prev.id ?? 0);
+}
+
 export function summarizeGitHubPr(
   prJson: GitHubPrPayload,
   checkRuns: GitHubCheckRunPayload[] | null,
   commitStatuses: GitHubCommitStatusPayload[] | null,
   reviews: GitHubReviewPayload[] | null,
+  options?: { checksIncomplete?: boolean },
 ): ExternalPrState {
   const state: ExternalPrState["state"] = prJson.merged ? "merged" : prJson.state === "closed" ? "closed" : "open";
   let passedCount = 0;
@@ -280,28 +305,37 @@ export function summarizeGitHubPr(
   }
 
   if (commitStatuses !== null) {
+    const latestByContext = new Map<string, GitHubCommitStatusPayload>();
+    let unnamedSeq = 0;
     for (const s of commitStatuses) {
-      if (s.state === "success") {
+      const key = typeof s.context === "string" && s.context !== "" ? s.context : `__unnamed_${unnamedSeq++}`;
+      const prev = latestByContext.get(key);
+      if (prev === undefined || isNewerCommitStatus(s, prev)) {
+        latestByContext.set(key, s);
+      }
+    }
+    for (const s of latestByContext.values()) {
+      const st = (s.state ?? "").toLowerCase();
+      if (st === "success") {
         passedCount++;
-      } else if (s.state === "pending") {
-        pendingCount++;
-        if (s.context) pendingNames.add(s.context);
-      } else if (s.state === "failure" || s.state === "error") {
+      } else if (st === "failure" || st === "error") {
         failedCount++;
         if (s.context) failedNames.add(s.context);
+      } else {
+        pendingCount++;
+        if (s.context) pendingNames.add(s.context);
       }
     }
   }
 
-  const checksFetched = checkRuns !== null || commitStatuses !== null;
+  const checksComplete = checkRuns !== null && commitStatuses !== null && !options?.checksIncomplete;
   const totalChecks = passedCount + failedCount + pendingCount;
   let checksState: ExternalPrState["checksState"] = "unknown";
-  if (checksFetched) {
-    if (totalChecks === 0) checksState = "no_checks";
-    else if (failedCount > 0) checksState = "failing";
-    else if (pendingCount > 0) checksState = "pending";
-    else checksState = "passing";
-  }
+  if (failedCount > 0) checksState = "failing";
+  else if (pendingCount > 0) checksState = "pending";
+  else if (!checksComplete) checksState = "unknown";
+  else if (totalChecks === 0) checksState = "no_checks";
+  else checksState = "passing";
 
   let reviewState: string | null = null;
   if (reviews !== null) {
@@ -345,6 +379,56 @@ export function summarizeGitHubPr(
   };
 }
 
+async function fetchPaginatedGitHubChecks<T>(
+  initialUrl: string,
+  headers: Record<string, string>,
+  fetchImpl: typeof fetch,
+  extract: (json: unknown) => T[] | null,
+): Promise<{ items: T[] | null; incomplete: boolean }> {
+  const items: T[] = [];
+  let url: string | null = initialUrl;
+
+  for (let page = 0; page < MAX_CHECK_PAGES && url !== null; page++) {
+    let res: Response;
+    try {
+      res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(20_000) });
+    } catch {
+      return { items: page === 0 ? null : items, incomplete: true };
+    }
+    if (!res.ok) {
+      return { items: page === 0 ? null : items, incomplete: true };
+    }
+    let json: unknown;
+    try {
+      json = await res.json();
+    } catch {
+      return { items: page === 0 ? null : items, incomplete: true };
+    }
+    const pageItems = extract(json);
+    if (pageItems === null) {
+      return { items: page === 0 ? null : items, incomplete: true };
+    }
+    items.push(...pageItems);
+
+    const nextRaw = parseLinkHeaderUrl(res.headers.get("link"), "next");
+    if (nextRaw === null) {
+      return { items, incomplete: false };
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(nextRaw);
+    } catch {
+      return { items, incomplete: true };
+    }
+    if (parsed.origin !== GITHUB_API_ORIGIN) {
+      return { items, incomplete: true };
+    }
+    url = parsed.toString();
+  }
+
+  return { items, incomplete: url !== null };
+}
+
 /**
  * Fetches an external PR's merge, checks (check-runs + commit statuses), and review state
  * via GitHub REST API using the same org-scoped token path as refreshBase.
@@ -360,7 +444,9 @@ export async function fetchGitHubPr(
     Authorization: `Bearer ${token}`,
     "User-Agent": "bb-plugin-ariadne",
   };
-  const prRes = await fetchImpl(`https://api.github.com/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}`, {
+  const owner = encodeURIComponent(ref.owner);
+  const repo = encodeURIComponent(ref.repo);
+  const prRes = await fetchImpl(`${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls/${ref.number}`, {
     headers,
     signal: AbortSignal.timeout(20_000),
   });
@@ -374,37 +460,44 @@ export async function fetchGitHubPr(
   let checkRuns: GitHubCheckRunPayload[] | null = null;
   let commitStatuses: GitHubCommitStatusPayload[] | null = null;
   let reviews: GitHubReviewPayload[] | null = null;
+  let checksIncomplete = false;
 
   if (isOpen && typeof sha === "string" && sha !== "") {
-    const [checksRes, statusRes, reviewsRes] = await Promise.all([
-      fetchImpl(`https://api.github.com/repos/${ref.owner}/${ref.repo}/commits/${sha}/check-runs?per_page=100`, {
+    const encodedSha = encodeURIComponent(sha);
+    const [checksResult, statusResult, reviewsRes] = await Promise.all([
+      fetchPaginatedGitHubChecks<GitHubCheckRunPayload>(
+        `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/commits/${encodedSha}/check-runs?per_page=100&filter=latest`,
         headers,
-        signal: AbortSignal.timeout(20_000),
-      }).catch(() => null),
-      fetchImpl(`https://api.github.com/repos/${ref.owner}/${ref.repo}/commits/${sha}/status`, {
+        fetchImpl,
+        (json) => {
+          const runs = (json as { check_runs?: unknown } | null)?.check_runs;
+          return Array.isArray(runs) ? (runs as GitHubCheckRunPayload[]) : null;
+        },
+      ),
+      fetchPaginatedGitHubChecks<GitHubCommitStatusPayload>(
+        `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/commits/${encodedSha}/status?per_page=100`,
         headers,
-        signal: AbortSignal.timeout(20_000),
-      }).catch(() => null),
-      fetchImpl(`https://api.github.com/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/reviews?per_page=100`, {
+        fetchImpl,
+        (json) => {
+          const statuses = (json as { statuses?: unknown } | null)?.statuses;
+          return Array.isArray(statuses) ? (statuses as GitHubCommitStatusPayload[]) : null;
+        },
+      ),
+      fetchImpl(`${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls/${ref.number}/reviews?per_page=100`, {
         headers,
         signal: AbortSignal.timeout(20_000),
       }).catch(() => null),
     ]);
-    if (checksRes?.ok) {
-      const checksJson = (await checksRes.json()) as { check_runs?: GitHubCheckRunPayload[] };
-      checkRuns = checksJson.check_runs ?? [];
-    }
-    if (statusRes?.ok) {
-      const statusJson = (await statusRes.json()) as { statuses?: GitHubCommitStatusPayload[] };
-      commitStatuses = statusJson.statuses ?? [];
-    }
+    checkRuns = checksResult.items;
+    commitStatuses = statusResult.items;
+    checksIncomplete = checksResult.incomplete || statusResult.incomplete;
     if (reviewsRes?.ok) {
       const reviewsJson = (await reviewsRes.json()) as GitHubReviewPayload[];
       reviews = Array.isArray(reviewsJson) ? reviewsJson : [];
     }
   }
 
-  return summarizeGitHubPr(prJson, checkRuns, commitStatuses, reviews);
+  return summarizeGitHubPr(prJson, checkRuns, commitStatuses, reviews, { checksIncomplete });
 }
 
 export function parseIgnoredAuthors(raw: string): Set<string> {

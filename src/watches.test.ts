@@ -258,6 +258,96 @@ test("externalPrToSummary derives attention states consistently", () => {
     }).attention,
     "merged",
   );
+  assert.equal(
+    externalPrToSummary({
+      number: 5,
+      url: "https://github.com/o/r/pull/5",
+      state: "open",
+      draft: false,
+      checksState: "passing",
+      passedCount: 0,
+      failedCount: 0,
+      pendingCount: 0,
+      reviewState: "approved",
+    }).attention,
+    "open",
+  );
+  assert.equal(
+    externalPrToSummary({
+      number: 6,
+      url: "https://github.com/o/r/pull/6",
+      state: "open",
+      draft: false,
+      checksState: "passing",
+      passedCount: 2,
+      failedCount: 1,
+      pendingCount: 0,
+      reviewState: "approved",
+    }).attention,
+    "checks_failed",
+  );
+});
+
+test("evaluateWatch pr-checks guards empty and contradictory rollups and checks failures first", async () => {
+  const task = makeTask();
+  const pw = makeWatch({ kind: "pr-checks", target: "acme/app#77" });
+
+  const emptyPassing = await evaluateWatch(
+    pw,
+    task,
+    baseCtx({
+      fetchExternalPr: async () => ({
+        number: 77,
+        url: "https://github.com/acme/app/pull/77",
+        state: "open",
+        checksState: "passing",
+        failedCount: 0,
+        pendingCount: 0,
+        passedCount: 0,
+      }),
+    }),
+  );
+  assert.equal(emptyPassing.status, "pending");
+  assert.equal(emptyPassing.state, "checks no_checks (0 pending)");
+
+  const contradictoryPending = await evaluateWatch(
+    pw,
+    task,
+    baseCtx({
+      fetchExternalPr: async () => ({
+        number: 77,
+        url: "https://github.com/acme/app/pull/77",
+        state: "open",
+        checksState: "passing",
+        failedCount: 0,
+        pendingCount: 1,
+        passedCount: 1,
+        pendingNames: ["ci/status"],
+      }),
+    }),
+  );
+  assert.equal(contradictoryPending.status, "pending");
+  assert.equal(contradictoryPending.state, "checks pending (1 pending: ci/status)");
+
+  const failureFirst = await evaluateWatch(
+    pw,
+    task,
+    baseCtx({
+      fetchExternalPr: async () => ({
+        number: 77,
+        url: "https://github.com/acme/app/pull/77",
+        state: "open",
+        checksState: "passing",
+        failedCount: 1,
+        pendingCount: 0,
+        passedCount: 2,
+        failedNames: ["ci/build"],
+      }),
+    }),
+  );
+  assert.equal(failureFirst.status, "triggered");
+  assert.equal(failureFirst.state, "failing");
+  assert.match(failureFirst.detail, /1 failed: ci\/build;/);
 });
 
 test("shouldNotifyStalledWatch only flags long-pending active pr-checks and command watches", () => {

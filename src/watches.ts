@@ -31,13 +31,18 @@ export function externalPrToSummary(pr: ExternalPrState): PrSummary {
     attention = pr.state;
   } else if (pr.mergeableState === "conflicts") {
     attention = "conflicts";
-  } else if (pr.checksState === "failing") {
+  } else if (pr.checksState === "failing" || pr.failedCount > 0) {
     attention = "checks_failed";
   } else if (pr.reviewState === "changes_requested") {
     attention = "changes_requested";
   } else if (pr.draft) {
     attention = "draft";
-  } else if (pr.reviewState === "approved" && pr.checksState === "passing") {
+  } else if (
+    pr.reviewState === "approved" &&
+    pr.checksState === "passing" &&
+    pr.passedCount > 0 &&
+    pr.pendingCount === 0
+  ) {
     attention = "ready_to_merge";
   } else {
     attention = "open";
@@ -240,14 +245,7 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
       if (state === "merged" || state === "closed") {
         return { status: "triggered", state, detail: `PR is already ${state}: ${url}` };
       }
-      if (checksState === "passing") {
-        return {
-          status: "triggered",
-          state: "passing",
-          detail: `PR checks passed (${passedCount} passed): ${url}`,
-        };
-      }
-      if (checksState === "failing") {
+      if (checksState === "failing" || failedCount > 0) {
         const failedList = formatCheckNames(failedNames);
         const failedPart = failedList !== "" ? `${failedCount} failed: ${failedList}; ` : `${failedCount} failed, `;
         return {
@@ -256,9 +254,17 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
           detail: `PR checks failed (${failedPart}${passedCount} passed, ${pendingCount} pending): ${url}`,
         };
       }
+      if (checksState === "passing" && passedCount > 0 && pendingCount === 0) {
+        return {
+          status: "triggered",
+          state: "passing",
+          detail: `PR checks passed (${passedCount} passed): ${url}`,
+        };
+      }
+      const displayState = checksState === "passing" ? (pendingCount > 0 ? "pending" : "no_checks") : checksState;
       const pendingList = formatCheckNames(pendingNames);
       const pendingPart = pendingList !== "" ? `${pendingCount} pending: ${pendingList}` : `${pendingCount} pending`;
-      return { status: "pending", state: `checks ${checksState} (${pendingPart})` };
+      return { status: "pending", state: `checks ${displayState} (${pendingPart})` };
     }
 
     case "command": {
