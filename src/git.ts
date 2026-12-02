@@ -147,7 +147,8 @@ export interface GitHubPrPayload {
   updated_at?: string | null;
   mergeable?: boolean | null;
   mergeable_state?: string | null;
-  head?: { sha?: string };
+  head?: { sha?: string; ref?: string };
+  base?: { ref?: string };
 }
 
 export interface GitHubCheckRunPayload {
@@ -373,6 +374,9 @@ export function summarizeGitHubPr(
     passedCount,
     pendingNames: [...pendingNames],
     failedNames: [...failedNames],
+    headSha: typeof prJson.head?.sha === "string" && prJson.head.sha !== "" ? prJson.head.sha : null,
+    headBranch: typeof prJson.head?.ref === "string" && prJson.head.ref !== "" ? prJson.head.ref : null,
+    baseBranch: typeof prJson.base?.ref === "string" && prJson.base.ref !== "" ? prJson.base.ref : null,
     updatedAt: prJson.updated_at ?? null,
     reviewState,
     mergeableState,

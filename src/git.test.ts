@@ -105,7 +105,8 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
           draft: true,
           updated_at: "2026-11-30T21:00:00Z",
           mergeable: true,
-          head: { sha: "abc123" },
+          head: { sha: "abc123", ref: "feat/child" },
+          base: { ref: "feat/parent" },
         }),
         { status: 200 },
       );
@@ -139,6 +140,9 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
   }) as typeof fetch;
 
   const openPr = await fetchGitHubPr({ owner: "acme", repo: "app", number: 10 }, "echo fake-token", fakeFetch);
+  assert.equal(openPr.headSha, "abc123");
+  assert.equal(openPr.headBranch, "feat/child");
+  assert.equal(openPr.baseBranch, "feat/parent");
   assert.equal(openPr.checksState, "failing");
   assert.equal(openPr.passedCount, 1);
   assert.equal(openPr.failedCount, 1);

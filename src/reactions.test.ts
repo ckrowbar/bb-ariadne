@@ -3,10 +3,14 @@ import { test } from "node:test";
 import type { PrSummary } from "./contract.ts";
 import {
   decidePrReaction,
+  evaluateStackReactionGuards,
+  findResourceLockConflict,
   isTransientProviderError,
+  orderTasksUpstreamFirst,
   shouldCompactManager,
   shouldRotateWorker,
   shouldRunVerifier,
+  type TaskRuntimeFact,
 } from "./reactions.ts";
 
 const defaultPolicy = {
@@ -104,6 +108,298 @@ test("decidePrReaction handles conflicts, changes_requested policy, ready_to_mer
   if (greenDecision.kind === "escalate") {
     assert.equal(greenDecision.signature, "draft_green:42");
   }
+});
+
+test("decidePrReaction skips negative reactions for parked/deferred/locked tasks while preserving merge and green signals", () => {
+  const failingPr = makePr({
+    attention: "checks_failed",
+    checks: { state: "failing", passed: 1, failed: 2, pending: 0, failedNames: ["unit", "lint"] },
+    headSha: "sha-1",
+  });
+  const conflictsPr = makePr({ attention: "conflicts", mergeableState: "conflicts", headSha: "sha-1" });
+  const reviewPr = makePr({ attention: "changes_requested", reviewState: "changes_requested", headSha: "sha-1" });
+  const contradictoryReady = makePr({
+    attention: "ready_to_merge",
+    checks: { state: "failing", passed: 1, failed: 1, pending: 0 },
+  });
+  const draftGreen = makePr({
+    attention: "draft",
+    checks: { state: "passing", passed: 3, failed: 0, pending: 0 },
+  });
+  const readyPr = makePr({ attention: "ready_to_merge" });
+  const mergedPr = makePr({ state: "merged", attention: "merged" });
+
+  for (const status of ["waiting", "blocked", "queued"] as const) {
+    assert.equal(decidePrReaction({ status, reactionCounts: {} }, failingPr, false, defaultPolicy).kind, "none");
+    assert.equal(decidePrReaction({ status, reactionCounts: { ci_failed: 2 } }, failingPr, false, defaultPolicy).kind, "none");
+    assert.equal(decidePrReaction({ status, reactionCounts: {} }, conflictsPr, false, defaultPolicy).kind, "none");
+    assert.equal(
+      decidePrReaction({ status, reactionCounts: {} }, reviewPr, false, { ...defaultPolicy, autoReactReviews: true }).kind,
+      "none",
+    );
+    assert.equal(decidePrReaction({ status, reactionCounts: {} }, contradictoryReady, false, defaultPolicy).kind, "none");
+    assert.equal(decidePrReaction({ status, reactionCounts: {} }, draftGreen, false, defaultPolicy).kind, "escalate");
+    assert.equal(decidePrReaction({ status, reactionCounts: {} }, readyPr, false, defaultPolicy).kind, "escalate");
+    assert.equal(decidePrReaction({ status, reactionCounts: {} }, mergedPr, false, defaultPolicy).kind, "mark-done");
+  }
+
+  // deferStackTransient defers CI and conflicts (including escalations) while keeping review feedback, green, and merge.
+  assert.equal(
+    decidePrReaction({ status: "in-review", reactionCounts: {} }, failingPr, false, defaultPolicy, { deferStackTransient: true }).kind,
+    "none",
+  );
+  assert.equal(
+    decidePrReaction({ status: "in-review", reactionCounts: {} }, conflictsPr, false, { ...defaultPolicy, autoReactConflicts: false }, { deferStackTransient: true }).kind,
+    "none",
+  );
+  assert.equal(
+    decidePrReaction({ status: "in-review", reactionCounts: {} }, reviewPr, false, defaultPolicy, { deferStackTransient: true }).kind,
+    "escalate",
+  );
+  assert.equal(
+    decidePrReaction({ status: "in-review", reactionCounts: {} }, mergedPr, false, defaultPolicy, { deferStackTransient: true }).kind,
+    "mark-done",
+  );
+
+  // resourceLocked also suppresses auto-review-feedback so two workers never mutate the same branch/worktree.
+  assert.equal(
+    decidePrReaction(
+      { status: "in-review", reactionCounts: {} },
+      reviewPr,
+      false,
+      { ...defaultPolicy, autoReactReviews: true },
+      { resourceLocked: true },
+    ).kind,
+    "none",
+  );
+});
+
+test("decidePrReaction dedupes CI, conflict, and review signatures by headSha and failed checks rather than pr.updatedAt", () => {
+  const baseFailing = makePr({
+    attention: "checks_failed",
+    checks: { state: "failing", passed: 1, failed: 2, pending: 0, failedNames: ["test-b", "test-a"] },
+    headSha: "sha-a",
+    updatedAt: "2026-12-01T10:00:00Z",
+  });
+  const editedCommentSameFailure = makePr({
+    ...baseFailing,
+    checks: { state: "failing", passed: 1, failed: 2, pending: 0, failedNames: ["test-a", "test-b"] },
+    updatedAt: "2026-12-01T10:05:00Z",
+  });
+  const newCommitSameFailure = makePr({
+    ...baseFailing,
+    headSha: "sha-b",
+    updatedAt: "2026-12-01T10:06:00Z",
+  });
+
+  const d1 = decidePrReaction({ status: "in-review", reactionCounts: { ci_failed: 2 } }, baseFailing, false, defaultPolicy);
+  const d2 = decidePrReaction({ status: "in-review", reactionCounts: { ci_failed: 2 } }, editedCommentSameFailure, false, defaultPolicy);
+  const d3 = decidePrReaction({ status: "in-review", reactionCounts: { ci_failed: 2 } }, newCommitSameFailure, false, defaultPolicy);
+  assert.equal(d1.kind, "escalate");
+  assert.equal(d2.kind, "escalate");
+  assert.equal(d3.kind, "escalate");
+  if (d1.kind === "escalate" && d2.kind === "escalate" && d3.kind === "escalate") {
+    assert.equal(d1.signature, "ci_failed:42:sha-a:test-a,test-b");
+    assert.equal(d2.signature, d1.signature);
+    assert.notEqual(d3.signature, d1.signature);
+  }
+
+  const c1 = decidePrReaction(
+    { status: "in-review", reactionCounts: { conflicts: 2 } },
+    makePr({ attention: "conflicts", mergeableState: "conflicts", headSha: "sha-a", updatedAt: "2026-12-01T10:00:00Z" }),
+    false,
+    defaultPolicy,
+  );
+  const c2 = decidePrReaction(
+    { status: "in-review", reactionCounts: { conflicts: 2 } },
+    makePr({ attention: "conflicts", mergeableState: "conflicts", headSha: "sha-a", updatedAt: "2026-12-01T10:10:00Z" }),
+    false,
+    defaultPolicy,
+  );
+  assert.equal(c1.kind, "escalate");
+  assert.equal(c2.kind, "escalate");
+  if (c1.kind === "escalate" && c2.kind === "escalate") {
+    assert.equal(c1.signature, "conflicts:42:sha-a");
+    assert.equal(c2.signature, c1.signature);
+  }
+});
+
+function makeFact(
+  id: string,
+  overrides: Partial<TaskRuntimeFact["task"]> & {
+    workerBusy?: boolean;
+    worktreePath?: string | null;
+    projectId?: string | null;
+    defaultBranch?: string | null;
+  } = {},
+): TaskRuntimeFact {
+  const { workerBusy = false, worktreePath = null, projectId = "proj_1", defaultBranch = "main", ...taskOverrides } = overrides;
+  return {
+    task: {
+      id,
+      workstream: "stack-ws",
+      title: `Task ${id}`,
+      status: "in-review",
+      workerThreadId: `thr_${id}`,
+      environmentId: `env_${id}`,
+      branch: `feat/${id}`,
+      baseBranch: "main",
+      projectId,
+      prUrl: null,
+      pr: null,
+      dependsOn: [],
+      links: [],
+      prompt: null,
+      createdAt: 1,
+      ...taskOverrides,
+    },
+    projectId,
+    workerBusy,
+    worktreePath,
+    defaultBranch,
+  };
+}
+
+test("evaluateStackReactionGuards defers via transitive dependsOn, PR baseBranch stack, and active stack-sync references without false positives", () => {
+  // 3-level stack linked only by PR baseBranch (no dependsOn).
+  const p1 = makeFact("t_1", {
+    status: "running",
+    branch: "feat/part-1",
+    pr: makePr({ number: 1, url: "https://github.com/acme/app/pull/1", headBranch: "feat/part-1", baseBranch: "main" }),
+  });
+  const p2 = makeFact("t_2", {
+    status: "in-review",
+    branch: "feat/part-2",
+    baseBranch: "feat/part-1",
+    pr: makePr({ number: 2, url: "https://github.com/acme/app/pull/2", headBranch: "feat/part-2", baseBranch: "feat/part-1" }),
+  });
+  const p3 = makeFact("t_3", {
+    status: "in-review",
+    branch: "feat/part-3",
+    baseBranch: "feat/part-2",
+    pr: makePr({ number: 3, url: "https://github.com/acme/app/pull/3", headBranch: "feat/part-3", baseBranch: "feat/part-2" }),
+  });
+  const unrelated = makeFact("t_u", {
+    status: "in-review",
+    branch: "feat/unrelated",
+    pr: makePr({ number: 4, url: "https://github.com/acme/app/pull/4", headBranch: "feat/unrelated", baseBranch: "main" }),
+  });
+  const all = [p3, p2, p1, unrelated];
+
+  assert.equal(evaluateStackReactionGuards(p2, all).deferStackTransient, true);
+  assert.equal(evaluateStackReactionGuards(p3, all).deferStackTransient, true);
+  assert.equal(evaluateStackReactionGuards(unrelated, all).deferStackTransient, false);
+
+  // Topological ordering puts p1 -> p2 -> p3 even when given reverse order.
+  assert.deepEqual(
+    orderTasksUpstreamFirst([p3, p2, p1]).map((f) => f.task.id),
+    ["t_1", "t_2", "t_3"],
+  );
+
+  // Queued upstream in dependsOn also defers downstream; waiting upstream does not.
+  const depQueued = makeFact("t_q", { status: "queued", branch: null, environmentId: null });
+  const depWaiting = makeFact("t_w", { status: "waiting", branch: "feat/wait" });
+  const childOfQueued = makeFact("t_cq", { dependsOn: ["t_q"] });
+  const childOfWaiting = makeFact("t_cw", { dependsOn: ["t_w"] });
+  assert.equal(evaluateStackReactionGuards(childOfQueued, [depQueued, childOfQueued]).deferStackTransient, true);
+  assert.equal(evaluateStackReactionGuards(childOfWaiting, [depWaiting, childOfWaiting]).deferStackTransient, false);
+
+  // Child task mentioning its own parent's branch/PR/id in prompt must NOT block its parent.
+  const idleParent = makeFact("t_parent", {
+    status: "in-review",
+    branch: "feat/parent",
+    prUrl: "https://github.com/acme/app/pull/10",
+    pr: makePr({ number: 10, url: "https://github.com/acme/app/pull/10", headBranch: "feat/parent", baseBranch: "main" }),
+  });
+  const runningChild = makeFact("t_child", {
+    status: "running",
+    branch: "feat/child",
+    baseBranch: "feat/parent",
+    dependsOn: ["t_parent"],
+    prompt: "Build child PR on top of feat/parent (t_parent, https://github.com/acme/app/pull/10).",
+    pr: makePr({ number: 11, url: "https://github.com/acme/app/pull/11", headBranch: "feat/child", baseBranch: "feat/parent" }),
+  });
+  const siblingChild = makeFact("t_sibling", {
+    status: "in-review",
+    branch: "feat/sibling",
+    baseBranch: "feat/parent",
+    dependsOn: ["t_parent"],
+    pr: makePr({ number: 12, url: "https://github.com/acme/app/pull/12", headBranch: "feat/sibling", baseBranch: "feat/parent" }),
+  });
+  assert.equal(evaluateStackReactionGuards(idleParent, [idleParent, runningChild, siblingChild]).deferStackTransient, false);
+  assert.equal(evaluateStackReactionGuards(siblingChild, [idleParent, runningChild, siblingChild]).deferStackTransient, false);
+
+  // Dedicated stack-sync worker (no PR, no dependsOn) referencing child branch or upstream branch locks/defers children.
+  const stackSync = makeFact("t_sync", {
+    status: "running",
+    branch: "sync/temp",
+    baseBranch: "main",
+    prompt: "Sync stack sequentially: merge feat/part-1 into feat/part-2 and push.",
+  });
+  const p1Idle = { ...p1, task: { ...p1.task, status: "in-review" as const } };
+  const syncFacts = [p1Idle, p2, p3, stackSync];
+  const g2 = evaluateStackReactionGuards(p2, syncFacts);
+  assert.equal(g2.deferStackTransient, true);
+  assert.equal(g2.resourceLocked, true);
+  const g3 = evaluateStackReactionGuards(p3, syncFacts);
+  assert.equal(g3.deferStackTransient, true);
+
+  // Retargeted PR baseBranch="main" supersedes stale spawn-time baseBranch="feat/part-1".
+  const retargeted = makeFact("t_ret", {
+    status: "in-review",
+    branch: "feat/retargeted",
+    baseBranch: "feat/part-1",
+    pr: makePr({ number: 99, headBranch: "feat/retargeted", baseBranch: "main" }),
+  });
+  assert.equal(evaluateStackReactionGuards(retargeted, [p1, retargeted]).deferStackTransient, false);
+});
+
+test("findResourceLockConflict catches shared environment, worktree path, and non-default branch within same project", () => {
+  const target = makeFact("t_target", {
+    status: "in-review",
+    environmentId: "env_shared",
+    worktreePath: "/tmp/wt/feature-a",
+    branch: "feat/a",
+    projectId: "proj_1",
+  });
+
+  const sameEnv = makeFact("t_env", { status: "running", environmentId: "env_shared", branch: "feat/other" });
+  assert.match(findResourceLockConflict(target, [sameEnv])?.reason ?? "", /environment env_shared/);
+
+  const samePath = makeFact("t_path", {
+    status: "running",
+    environmentId: "env_other",
+    worktreePath: "/tmp/wt/feature-a/",
+    branch: "feat/other",
+  });
+  assert.match(findResourceLockConflict(target, [samePath])?.reason ?? "", /worktree \/tmp\/wt\/feature-a/);
+
+  const sameBranchSameProject = makeFact("t_br", {
+    status: "running",
+    environmentId: "env_other",
+    worktreePath: "/tmp/wt/other",
+    branch: "feat/a",
+    workstream: "other-ws",
+    projectId: "proj_1",
+  });
+  assert.match(findResourceLockConflict(target, [sameBranchSameProject])?.reason ?? "", /branch "feat\/a"/);
+
+  const sameBranchDiffProject = makeFact("t_br_other_proj", {
+    status: "running",
+    environmentId: "env_other",
+    worktreePath: "/tmp/wt/other",
+    branch: "feat/a",
+    workstream: "other-ws",
+    projectId: "proj_2",
+  });
+  assert.equal(findResourceLockConflict(target, [sameBranchDiffProject]), null);
+
+  // Idle/in-review tasks and default branch never lock.
+  const idleSameBranch = makeFact("t_idle", { status: "in-review", environmentId: "env_other", branch: "feat/a" });
+  assert.equal(findResourceLockConflict(target, [idleSameBranch]), null);
+  const mainTarget = makeFact("t_m1", { status: "in-review", environmentId: "env_1", branch: "main" });
+  const mainRunning = makeFact("t_m2", { status: "running", environmentId: "env_2", branch: "main" });
+  assert.equal(findResourceLockConflict(mainTarget, [mainRunning]), null);
 });
 
 test("isTransientProviderError distinguishes temporary gateway/network errors from permanent ones", () => {

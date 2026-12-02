@@ -205,19 +205,23 @@ test("evaluateWatch includes pending and failing check names and truncates long 
 });
 
 test("externalPrToSummary derives attention states consistently", () => {
-  assert.equal(
-    externalPrToSummary({
-      number: 1,
-      url: "https://github.com/o/r/pull/1",
-      state: "open",
-      draft: true,
-      checksState: "passing",
-      passedCount: 3,
-      failedCount: 0,
-      pendingCount: 0,
-    }).attention,
-    "draft",
-  );
+  const draftSummary = externalPrToSummary({
+    number: 1,
+    url: "https://github.com/o/r/pull/1",
+    state: "open",
+    draft: true,
+    checksState: "passing",
+    passedCount: 3,
+    failedCount: 0,
+    pendingCount: 0,
+    headSha: "deadbeef",
+    headBranch: "feat/child",
+    baseBranch: "feat/parent",
+  });
+  assert.equal(draftSummary.attention, "draft");
+  assert.equal(draftSummary.headSha, "deadbeef");
+  assert.equal(draftSummary.headBranch, "feat/child");
+  assert.equal(draftSummary.baseBranch, "feat/parent");
   assert.equal(
     externalPrToSummary({
       number: 2,

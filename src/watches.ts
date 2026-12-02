@@ -20,6 +20,9 @@ export interface ExternalPrState {
   passedCount: number;
   pendingNames?: string[];
   failedNames?: string[];
+  headSha?: string | null;
+  headBranch?: string | null;
+  baseBranch?: string | null;
   updatedAt?: string | null;
   reviewState?: string | null;
   mergeableState?: string | null;
@@ -62,6 +65,9 @@ export function externalPrToSummary(pr: ExternalPrState): PrSummary {
       ...(pr.pendingNames && pr.pendingNames.length > 0 ? { pendingNames: pr.pendingNames } : {}),
       ...(pr.failedNames && pr.failedNames.length > 0 ? { failedNames: pr.failedNames } : {}),
     },
+    headSha: pr.headSha ?? null,
+    headBranch: pr.headBranch ?? null,
+    baseBranch: pr.baseBranch ?? null,
     updatedAt: pr.updatedAt ?? null,
     reviewState: pr.reviewState ?? null,
     mergeableState: pr.mergeableState ?? null,
