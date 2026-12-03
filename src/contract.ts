@@ -55,6 +55,12 @@ export const agentDefaultsSchema = z.object({
 });
 export type AgentDefaults = z.infer<typeof agentDefaultsSchema>;
 
+export const prCommentPrefsSchema = z.object({
+  users: z.boolean(),
+  bots: z.boolean(),
+});
+export type PrCommentPrefs = z.infer<typeof prCommentPrefsSchema>;
+
 const prSchema = z.object({
   number: z.number(),
   title: z.string(),
@@ -69,9 +75,13 @@ const prSchema = z.object({
     pendingNames: z.array(z.string()).optional(),
     failedNames: z.array(z.string()).optional(),
   }),
+  headSha: z.string().nullable().optional(),
+  headBranch: z.string().nullable().optional(),
+  baseBranch: z.string().nullable().optional(),
   updatedAt: z.string().nullable().optional(),
   author: z.string().nullable().optional(),
   reviewState: z.string().nullable().optional(),
+  latestChangesRequestedId: z.string().nullable().optional(),
   mergeableState: z.string().nullable().optional(),
 });
 export type PrSummary = z.infer<typeof prSchema>;
@@ -155,6 +165,7 @@ const workstreamSchema = z.object({
   archived: z.boolean(),
   ariadneExecution: executionConfigSchema,
   workerExecution: executionConfigSchema,
+  prComments: prCommentPrefsSchema,
   counts: z.object({
     queued: z.number(),
     running: z.number(),
@@ -199,7 +210,10 @@ export type DeletionPreview = z.infer<typeof deletionPreviewSchema>;
 export const rpcContract = defineRpcContract({
   overview: {
     input: z.null(),
-    output: z.object({ workstreams: z.array(workstreamSchema) }),
+    output: z.object({
+      workstreams: z.array(workstreamSchema),
+      notifyPrCommentsGlobal: z.boolean(),
+    }),
   },
   projects: {
     input: z.null(),
@@ -222,8 +236,17 @@ export const rpcContract = defineRpcContract({
       links: z.array(z.string().trim().min(1)).max(20),
       ariadne: executionConfigSchema.optional(),
       worker: executionConfigSchema.optional(),
+      prComments: prCommentPrefsSchema.partial().optional(),
     }),
     output: z.object({ ariadneThreadId: z.string() }),
+  },
+  workstream_pr_comments_set: {
+    input: z.object({
+      name: z.string(),
+      users: z.boolean().optional(),
+      bots: z.boolean().optional(),
+    }),
+    output: prCommentPrefsSchema,
   },
   workstream_archive: {
     input: z.object({ name: z.string() }),

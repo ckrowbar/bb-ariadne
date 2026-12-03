@@ -14,7 +14,7 @@ import type {
   WatchOwner,
   WatchStatus,
 } from "./constants.ts";
-import type { Note, PrSummary, StagingEntry, Task, TaskRun, Watch } from "./contract.ts";
+import type { Note, PrCommentPrefs, PrSummary, StagingEntry, Task, TaskRun, Watch } from "./contract.ts";
 import { parseExecutionJson, serializeExecutionJson, type ExecutionConfig } from "./execution.ts";
 import type { TurnStarter, TurnStateRecord, TurnStateStore } from "./notifications.ts";
 
@@ -28,6 +28,8 @@ export interface WorkstreamRow {
   links_json: string;
   ariadne_execution_json: string | null;
   worker_execution_json: string | null;
+  pr_comments_users: number;
+  pr_comments_bots: number;
   archived_at: number | null;
   created_at: number;
 }
@@ -224,6 +226,8 @@ const MIGRATIONS = [
      updated_at INTEGER NOT NULL)`,
   `ALTER TABLE workstreams ADD COLUMN title TEXT`,
   `ALTER TABLE watches ADD COLUMN owner TEXT NOT NULL DEFAULT 'worker'`,
+  `ALTER TABLE workstreams ADD COLUMN pr_comments_users INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE workstreams ADD COLUMN pr_comments_bots INTEGER NOT NULL DEFAULT 0`,
 ];
 
 function parseStringArray(json: string | null | undefined): string[] {
@@ -367,12 +371,19 @@ export function openStore(bb: BbPluginApi) {
       ariadneThreadId: string,
       projectId: string,
       links: string[],
-      execution?: { ariadne?: Partial<ExecutionConfig> | null; worker?: Partial<ExecutionConfig> | null; title?: string | null },
+      execution?: {
+        ariadne?: Partial<ExecutionConfig> | null;
+        worker?: Partial<ExecutionConfig> | null;
+        title?: string | null;
+        prComments?: Partial<PrCommentPrefs> | null;
+      },
     ) {
       const cleanTitle = execution?.title?.trim() || null;
+      const prUsers = execution?.prComments?.users ?? true;
+      const prBots = execution?.prComments?.bots ?? false;
       db.prepare(
-        `INSERT INTO workstreams (name, title, ariadne_thread_id, project_id, links_json, ariadne_execution_json, worker_execution_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO workstreams (name, title, ariadne_thread_id, project_id, links_json, ariadne_execution_json, worker_execution_json, pr_comments_users, pr_comments_bots, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         name,
         cleanTitle,
@@ -381,6 +392,8 @@ export function openStore(bb: BbPluginApi) {
         JSON.stringify(links),
         serializeExecutionJson(execution?.ariadne),
         serializeExecutionJson(execution?.worker),
+        prUsers ? 1 : 0,
+        prBots ? 1 : 0,
         Date.now(),
       );
     },
@@ -400,6 +413,7 @@ export function openStore(bb: BbPluginApi) {
         links: string[];
         ariadneExecution: Partial<ExecutionConfig> | null;
         workerExecution: Partial<ExecutionConfig> | null;
+        prComments: Partial<PrCommentPrefs>;
       }>,
     ): WorkstreamRow | undefined {
       const columns: Record<string, unknown> = {};
@@ -410,6 +424,12 @@ export function openStore(bb: BbPluginApi) {
       }
       if (changes.workerExecution !== undefined) {
         columns.worker_execution_json = serializeExecutionJson(changes.workerExecution);
+      }
+      if (changes.prComments?.users !== undefined) {
+        columns.pr_comments_users = changes.prComments.users ? 1 : 0;
+      }
+      if (changes.prComments?.bots !== undefined) {
+        columns.pr_comments_bots = changes.prComments.bots ? 1 : 0;
       }
       const keys = Object.keys(columns);
       if (keys.length > 0) {
@@ -432,10 +452,27 @@ export function openStore(bb: BbPluginApi) {
         const runThreads = db.prepare("SELECT thread_id FROM task_runs WHERE workstream = ?").all(name) as {
           thread_id: string;
         }[];
-        const delDigest = db.prepare("DELETE FROM digest_state WHERE key IN (?, ?, ?, ?, ?, ?)");
+        const delDigest = db.prepare(
+          "DELETE FROM digest_state WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?) OR substr(key, 1, length(?)) = ? OR substr(key, 1, length(?)) = ?",
+        );
         const delTurn = db.prepare("DELETE FROM turn_state WHERE worker_thread_id = ?");
         for (const { id, worker_thread_id } of tasks) {
-          delDigest.run(`pr:${id}`, `pr-comments:${id}`, `stuck:${id}`, `harvest:${id}`, `react:${id}`, `dep-drop:${id}`);
+          const prPrefix = `pr:${id}:`;
+          const reactPrefix = `react:${id}:`;
+          delDigest.run(
+            `pr:${id}`,
+            `pr-comments:${id}`,
+            `stuck:${id}`,
+            `harvest:${id}`,
+            `react:${id}`,
+            `dep-drop:${id}`,
+            `dispatch-err:${id}`,
+            `defer:${id}`,
+            prPrefix,
+            prPrefix,
+            reactPrefix,
+            reactPrefix,
+          );
           if (worker_thread_id !== null) delTurn.run(worker_thread_id);
         }
         db.prepare("DELETE FROM digest_state WHERE key IN (?, ?, ?)").run(`compact:${name}`, `inflight:${name}`, `mgr-reply:${name}`);
@@ -454,6 +491,17 @@ export function openStore(bb: BbPluginApi) {
     },
     workerExecution(row: WorkstreamRow): ExecutionConfig {
       return parseExecutionJson(row.worker_execution_json);
+    },
+    prCommentPrefs(row: WorkstreamRow): PrCommentPrefs {
+      return {
+        users: row.pr_comments_users !== 0,
+        bots: row.pr_comments_bots === 1,
+      };
+    },
+    clearPrCommentCursorsForWorkstream(workstream: string) {
+      const tasks = db.prepare("SELECT id FROM tasks WHERE workstream = ?").all(workstream) as { id: string }[];
+      const del = db.prepare("DELETE FROM digest_state WHERE key = ?");
+      for (const { id } of tasks) del.run(`pr-comments:${id}`);
     },
 
     // Tasks

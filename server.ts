@@ -22,6 +22,7 @@ import {
   type BoardTask,
   type DependsMode,
   type ExecutionConfig,
+  type PrCommentPrefs,
   type PrSummary,
   type ReasoningLevel,
   type RunPhase,
@@ -64,19 +65,27 @@ import { ariadneInstructions, MEMORY_INSTRUCTIONS, verifierInstructions, workerI
 import { WorkerTurns } from "./src/notifications.ts";
 import {
   decidePrReaction,
+  evaluateStackReactionGuards,
+  findResourceLockConflict,
   isTransientProviderError,
+  orderTasksUpstreamFirst,
   shouldCompactManager,
   shouldRotateWorker,
   shouldRunVerifier,
+  taskHeadBranches,
+  type TaskRuntimeFact,
 } from "./src/reactions.ts";
 import { computeTaskAttention, findDependencyCycle, isDependencySatisfied, planQueuedDispatch } from "./src/scheduler.ts";
 import {
+  envPrNeedsReactionMetadata,
   evaluateWatch,
   type ExternalPrState,
   externalPrToSummary,
   type GitHubPrRef,
+  mergeEnrichedEnvPr,
   parsePrTarget,
   parseTimerTarget,
+  reuseEnrichedPrMetadata,
   shouldNotifyStalledWatch,
 } from "./src/watches.ts";
 
@@ -249,14 +258,14 @@ export default async function plugin(bb: BbPluginApi) {
       type: "boolean",
       label: "Wake Ariadne on new PR comments",
       description:
-        "Notify Ariadne when new non-bot review comments, conversation comments, or review summaries arrive on open task PRs.",
+        "Global switch for PR comment wake-ups across workstreams. Each Ariadne thread also has its own Users and Bots toggles (default: users on, bots off).",
       default: true,
     },
     ignoredCommentAuthors: {
       type: "string",
       label: "Ignored PR comment authors",
       description:
-        "Comma-separated GitHub logins (in addition to Bot accounts) whose PR comments will not wake Ariadne.",
+        "Comma-separated GitHub logins (users or bots) whose PR comments will never wake Ariadne, even when enabled for a workstream.",
       default: "",
     },
     ignoreSlashCommandComments: {
@@ -331,9 +340,12 @@ export default async function plugin(bb: BbPluginApi) {
       .catch((error: unknown) => bb.log.warn(`plugin project ${config.pluginProjectId}: ${String(error)}`));
   }
   refreshPluginCheckout();
+  const publish = () => bb.realtime.publish(CHANGED_CHANNEL, { at: Date.now() });
+
   settings.onChange((next, prev) => {
     config = next;
     if (next.pluginProjectId !== prev.pluginProjectId) refreshPluginCheckout();
+    if (next.notifyPrComments !== prev.notifyPrComments) publish();
     kickReconciler();
   });
 
@@ -341,7 +353,6 @@ export default async function plugin(bb: BbPluginApi) {
   const markActivity = () => {
     lastActivityAt = Date.now();
   };
-  const publish = () => bb.realtime.publish(CHANGED_CHANNEL, { at: Date.now() });
   const workerTurns = new WorkerTurns(store.turnState);
 
   type PendingSessionAction = {
@@ -489,7 +500,11 @@ export default async function plugin(bb: BbPluginApi) {
     name: string,
     projectId: string,
     links: string[],
-    execution?: { ariadne?: Partial<ExecutionConfig>; worker?: Partial<ExecutionConfig> },
+    execution?: {
+      ariadne?: Partial<ExecutionConfig>;
+      worker?: Partial<ExecutionConfig>;
+      prComments?: Partial<PrCommentPrefs>;
+    },
   ): Promise<string> {
     if (store.workstream(name) !== undefined) throw new Error(`Workstream "${name}" already exists.`);
     const [source, defaults] = await Promise.all([projectSource(projectId), getAgentDefaults()]);
@@ -517,10 +532,31 @@ export default async function plugin(bb: BbPluginApi) {
     store.insertWorkstream(name, thread.id, projectId, links, {
       ariadne: ariadneOverride,
       worker: workerOverride,
+      prComments: execution?.prComments,
     });
     store.event("workstream-created", thread.id, name);
     publish();
     return thread.id;
+  }
+
+  function updateWorkstreamPrComments(ws: WorkstreamRow, patch: Partial<PrCommentPrefs>): PrCommentPrefs {
+    const prev = store.prCommentPrefs(ws);
+    const next: PrCommentPrefs = {
+      users: patch.users ?? prev.users,
+      bots: patch.bots ?? prev.bots,
+    };
+    if (next.users === prev.users && next.bots === prev.bots) return prev;
+    const wasAnyEnabled = prev.users || prev.bots;
+    const isAnyEnabled = next.users || next.bots;
+    store.updateWorkstream(ws.name, { prComments: next });
+    // Clear stale cursors when pausing or resuming from fully muted so unmuting re-seeds silently.
+    if (!isAnyEnabled || !wasAnyEnabled) {
+      store.clearPrCommentCursorsForWorkstream(ws.name);
+    }
+    store.event("workstream-pr-comments-updated", `users=${next.users}, bots=${next.bots}`, ws.name);
+    publish();
+    if (isAnyEnabled && !wasAnyEnabled) kickReconciler();
+    return next;
   }
 
   async function adoptWorkerThread(
@@ -1135,6 +1171,135 @@ export default async function plugin(bb: BbPluginApi) {
     return environmentId;
   }
 
+  class MutationLockError extends Error {
+    readonly blockerTaskId: string;
+    readonly blockerThreadId: string | null;
+    constructor(reason: string, blockerTaskId: string, blockerThreadId: string | null) {
+      super(reason);
+      this.name = "MutationLockError";
+      this.blockerTaskId = blockerTaskId;
+      this.blockerThreadId = blockerThreadId;
+    }
+  }
+
+  // Short-lived in-process mutex covering concurrent async spawn/rotate/steer calls
+  // before durable task status updates become visible to other tasks.
+  const inFlightMutations = new Map<string, { taskId: string; title: string; workerThreadId: string | null }>();
+
+  function taskProjectId(task: Pick<Task, "workstream" | "projectId">): string | null {
+    return task.projectId ?? store.workstream(task.workstream)?.project_id ?? null;
+  }
+
+  function mutationLockKeys(fact: TaskRuntimeFact): string[] {
+    const keys: string[] = [];
+    if (fact.task.environmentId !== null) keys.push(`env:${fact.task.environmentId}`);
+    const normPath = fact.worktreePath?.trim().replace(/\/+$/, "") ?? "";
+    if (normPath !== "") keys.push(`path:${normPath}`);
+    const projectId = fact.projectId ?? fact.task.projectId ?? fact.task.workstream;
+    for (const branch of taskHeadBranches(fact.task, fact.defaultBranch)) {
+      keys.push(`branch:${projectId}:${branch}`);
+    }
+    return keys;
+  }
+
+  async function buildTaskRuntimeFact(task: Task): Promise<TaskRuntimeFact> {
+    let workerBusy = false;
+    if (task.workerThreadId !== null) {
+      const thread = await bb.sdk.threads.get({ threadId: task.workerThreadId }).catch(() => null);
+      if (thread !== null) {
+        workerBusy = thread.status === "active" || thread.status === "starting";
+      }
+    }
+    const environmentId = await environmentIdFor(task);
+    const env = environmentId !== null ? await bb.sdk.environments.get({ environmentId }).catch(() => null) : null;
+    const envActive = env !== null && env.lifecycle.phase !== "destroyed";
+    const branch = envActive ? (await worktreeBranch(env)) ?? task.branch : task.branch;
+    const latest = store.task(task.id) ?? task;
+    return {
+      task: { ...latest, environmentId, branch },
+      projectId: taskProjectId(latest),
+      workerBusy,
+      worktreePath: envActive ? (env.path ?? null) : null,
+      defaultBranch: envActive ? (env.defaultBranch ?? null) : null,
+    };
+  }
+
+  async function findLiveMutationConflict(
+    task: Task,
+    opts?: { targetFact?: TaskRuntimeFact; prefetchedFacts?: TaskRuntimeFact[] },
+  ): Promise<{ blockerTaskId: string; blockerThreadId: string | null; reason: string } | null> {
+    const targetFact = opts?.targetFact ?? (await buildTaskRuntimeFact(task));
+    for (const key of mutationLockKeys(targetFact)) {
+      const holder = inFlightMutations.get(key);
+      if (holder !== undefined && holder.taskId !== task.id) {
+        return {
+          blockerTaskId: holder.taskId,
+          blockerThreadId: holder.workerThreadId,
+          reason: `concurrent operation on ${key} is already starting for ${holder.taskId} (${holder.title})`,
+        };
+      }
+    }
+
+    let candidates: TaskRuntimeFact[];
+    if (opts?.prefetchedFacts !== undefined) {
+      candidates = opts.prefetchedFacts;
+    } else {
+      const targetProject = taskProjectId(task);
+      const relevant = store.activeTasks().filter((other) => {
+        if (other.id === task.id) return false;
+        const ws = store.workstream(other.workstream);
+        if (ws === undefined || ws.archived_at !== null) return false;
+        if (other.workstream === task.workstream) return true;
+        if (targetFact.task.environmentId !== null && other.environmentId === targetFact.task.environmentId) return true;
+        return targetProject !== null && taskProjectId(other) === targetProject;
+      });
+      candidates = await Promise.all(relevant.map((other) => buildTaskRuntimeFact(other)));
+    }
+
+    const conflict = findResourceLockConflict(targetFact, candidates);
+    if (conflict === null) return null;
+    return {
+      blockerTaskId: conflict.blocker.id,
+      blockerThreadId: conflict.blocker.workerThreadId,
+      reason: conflict.reason,
+    };
+  }
+
+  async function withMutationLock<T>(
+    task: Task,
+    fn: () => Promise<T>,
+    opts?: { force?: boolean; targetFact?: TaskRuntimeFact; prefetchedFacts?: TaskRuntimeFact[] },
+  ): Promise<T> {
+    const targetFact = opts?.targetFact ?? (await buildTaskRuntimeFact(task));
+    if (!opts?.force) {
+      const conflict = await findLiveMutationConflict(task, {
+        targetFact,
+        prefetchedFacts: opts?.prefetchedFacts,
+      });
+      if (conflict !== null) {
+        throw new MutationLockError(conflict.reason, conflict.blockerTaskId, conflict.blockerThreadId);
+      }
+    }
+    const keys = mutationLockKeys(targetFact);
+    const entry = { taskId: task.id, title: task.title, workerThreadId: task.workerThreadId };
+    const acquired: string[] = [];
+    for (const key of keys) {
+      if (!inFlightMutations.has(key)) {
+        inFlightMutations.set(key, entry);
+        acquired.push(key);
+      }
+    }
+    try {
+      return await fn();
+    } finally {
+      for (const key of acquired) {
+        if (inFlightMutations.get(key)?.taskId === task.id) {
+          inFlightMutations.delete(key);
+        }
+      }
+    }
+  }
+
   /**
    * Rotates a task to a fresh nested worker thread reusing the same worktree.
    * Spawns the new run BEFORE archiving the old one so BB never retires the
@@ -1225,35 +1390,47 @@ export default async function plugin(bb: BbPluginApi) {
     message: string,
     phase: RunPhase,
     starter: "ariadne" | "orchestrator",
-    opts?: { forceRotate?: boolean; senderThreadId?: string },
+    opts?: {
+      forceRotate?: boolean;
+      senderThreadId?: string;
+      force?: boolean;
+      targetFact?: TaskRuntimeFact;
+      prefetchedFacts?: TaskRuntimeFact[];
+    },
   ): Promise<{ rotated: boolean; threadId: string }> {
-    if (task.workerThreadId === null) {
-      const launched = await launchTaskWorker(store.updateTask(task.id, { prompt: `${task.prompt ?? ""}\n\n${message}`.trim() })!);
-      return { rotated: false, threadId: launched.task.workerThreadId! };
-    }
-    const tokens = await readContextTokens(task.workerThreadId);
-    if (tokens !== null) store.updateTask(task.id, { contextTokens: tokens });
-    const wantRotate = Boolean(opts?.forceRotate) || shouldRotateWorker(tokens ?? task.contextTokens, config.workerRotateTokens);
-    if (wantRotate) {
-      try {
-        const rotated = await rotateTaskWorker(task, message, phase, starter);
-        return { rotated: true, threadId: rotated.threadId };
-      } catch (error) {
-        bb.log.warn(`rotate ${task.id} failed, falling back to send: ${String(error)}`);
-      }
-    }
-    store.updateTask(task.id, { status: "running" });
-    workerTurns.started(task.workerThreadId, starter);
-    await bb.sdk.threads.send({
-      threadId: task.workerThreadId,
-      mode: "auto",
-      input: [{ type: "text", text: message, mentions: [] }],
-      senderThreadId: opts?.senderThreadId,
-    });
-    store.event("worker-steered", `${phase} (${starter}) -> ${task.workerThreadId}`, task.workstream, task.id);
-    markActivity();
-    publish();
-    return { rotated: false, threadId: task.workerThreadId };
+    return withMutationLock(
+      task,
+      async () => {
+        if (task.workerThreadId === null) {
+          const launched = await launchTaskWorker(store.updateTask(task.id, { prompt: `${task.prompt ?? ""}\n\n${message}`.trim() })!);
+          return { rotated: false, threadId: launched.task.workerThreadId! };
+        }
+        const tokens = await readContextTokens(task.workerThreadId);
+        if (tokens !== null) store.updateTask(task.id, { contextTokens: tokens });
+        const wantRotate = Boolean(opts?.forceRotate) || shouldRotateWorker(tokens ?? task.contextTokens, config.workerRotateTokens);
+        if (wantRotate) {
+          try {
+            const rotated = await rotateTaskWorker(task, message, phase, starter);
+            return { rotated: true, threadId: rotated.threadId };
+          } catch (error) {
+            bb.log.warn(`rotate ${task.id} failed, falling back to send: ${String(error)}`);
+          }
+        }
+        store.updateTask(task.id, { status: "running" });
+        workerTurns.started(task.workerThreadId, starter);
+        await bb.sdk.threads.send({
+          threadId: task.workerThreadId,
+          mode: "auto",
+          input: [{ type: "text", text: message, mentions: [] }],
+          senderThreadId: opts?.senderThreadId,
+        });
+        store.event("worker-steered", `${phase} (${starter}) -> ${task.workerThreadId}`, task.workstream, task.id);
+        markActivity();
+        publish();
+        return { rotated: false, threadId: task.workerThreadId };
+      },
+      { force: opts?.force, targetFact: opts?.targetFact, prefetchedFacts: opts?.prefetchedFacts },
+    );
   }
 
   // ------------------------------------------------ clean-context verifier
@@ -1380,7 +1557,10 @@ export default async function plugin(bb: BbPluginApi) {
     if (result.passed) {
       store.resetReaction(task.id, "verify_failed");
       const hasOpenPr = task.prUrl !== null && task.pr?.state !== "merged";
-      const nextStatus = hasOpenPr ? "in-review" : "done";
+      // Preserve parked/terminal states if the manager moved the task while verification was running.
+      const preserveStatus =
+        task.status === "waiting" || task.status === "blocked" || task.status === "done" || task.status === "dropped";
+      const nextStatus = preserveStatus ? task.status : hasOpenPr ? "in-review" : "done";
       const handoff = [task.handoff, `Verified (${verifierThreadId}): ${result.summary}${checksBlock}`]
         .filter(Boolean)
         .join("\n\n")
@@ -1409,21 +1589,38 @@ export default async function plugin(bb: BbPluginApi) {
     store.updateTask(task.id, { handoff });
     store.event("verifier-failed", `attempt ${attempt}/${maxAttempts} ${verifierThreadId}: ${result.summary}`, ws.name, task.id);
 
-    if (attempt <= maxAttempts && task.workerThreadId !== null) {
+    const terminalOrParked =
+      task.status === "waiting" || task.status === "blocked" || task.status === "done" || task.status === "dropped";
+    if (!terminalOrParked && attempt <= maxAttempts && task.workerThreadId !== null) {
       const fixPrompt = `${ORCHESTRATOR_PREFIX} Independent verifier (@thread:${verifierThreadId}) rejected your work (attempt ${attempt}/${maxAttempts}).
 
 Summary: ${result.summary}${issuesBlock}${checksBlock}
 
 Verify each finding against the original task contract, fix real bugs, re-run tests, push if on a PR branch, and call ariadne_report(status="done") when ready.`;
-      await steerOrRotateTask(task, fixPrompt, "continue", "orchestrator");
-      return `Verification failed; routed findings back to worker (attempt ${attempt}/${maxAttempts}).`;
+      try {
+        await steerOrRotateTask(task, fixPrompt, "continue", "orchestrator");
+        return `Verification failed; routed findings back to worker (attempt ${attempt}/${maxAttempts}).`;
+      } catch (error) {
+        if (!(error instanceof MutationLockError)) throw error;
+        store.event("reaction-deferred", `verify fix blocked: ${error.message}`, ws.name, task.id);
+        publish();
+        await tellAriadne(
+          ws.ariadne_thread_id,
+          `${PLUGIN_PREFIX} Verification FAILED for ${task.id} (${task.title}) via @thread:${verifierThreadId}, but could not auto-steer worker because ${error.message}.\nSummary: ${result.summary}${issuesBlock}${checksBlock}`,
+          verifierThreadId,
+        );
+        return `Verification failed; escalated to Ariadne (${error.message}).`;
+      }
     }
 
-    store.updateTask(task.id, { status: "blocked" });
+    if (task.status !== "done" && task.status !== "dropped" && task.status !== "waiting") {
+      store.updateTask(task.id, { status: "blocked" });
+    }
+    const finalStatus = store.task(task.id)?.status ?? task.status;
     publish();
     await tellAriadne(
       ws.ariadne_thread_id,
-      `${PLUGIN_PREFIX} Verification FAILED for ${task.id} (${task.title}) via @thread:${verifierThreadId} after ${attempt}/${maxAttempts} cycles. Task moved to blocked.\nSummary: ${result.summary}${issuesBlock}${checksBlock}`,
+      `${PLUGIN_PREFIX} Verification FAILED for ${task.id} (${task.title}) via @thread:${verifierThreadId} after ${attempt}/${maxAttempts} cycles (status: ${finalStatus}).\nSummary: ${result.summary}${issuesBlock}${checksBlock}`,
       verifierThreadId,
     );
     return `Verification failed; escalated to Ariadne (retries exhausted).`;
@@ -1658,6 +1855,8 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         failed: pr.checks.failedCount,
         pending: pr.checks.pendingCount,
       },
+      headBranch: pr.headRefName || null,
+      baseBranch: pr.baseRefName || null,
       updatedAt: pr.updatedAt ?? null,
       reviewState: pr.review?.state ?? null,
       mergeableState: pr.mergeability?.state ?? null,
@@ -1723,26 +1922,32 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       try {
         const envPr = prSummary(await bb.sdk.environments.pullRequest({ environmentId: env.id }));
         if (envPr !== null) {
-          // BB's environment PR summary only exposes aggregate check counts (no check names).
-          // When ignoredCiChecks is configured and checks are failing or pending on an open PR,
-          // re-evaluate via GitHub's API so ignored checks don't trigger false CI reactions or block watches.
-          if (
+          // BB's environment PR summary omits check names, headSha, and review IDs.
+          // Enrich via GitHub REST when ignoredCiChecks may filter failing/pending checks
+          // or when an open PR is in an actionable reaction state.
+          const needsIgnoredCiFilter =
             hasIgnoredCiChecks &&
-            envPr.state === "open" &&
+            envPr.state !== "merged" &&
+            envPr.state !== "closed" &&
             (envPr.attention === "checks_failed" ||
               envPr.checks.state === "failing" ||
               envPr.checks.state === "pending" ||
               envPr.checks.failed > 0 ||
-              envPr.checks.pending > 0)
-          ) {
+              envPr.checks.pending > 0);
+          const needsReactionMetadata = envPrNeedsReactionMetadata(envPr);
+          if (needsIgnoredCiFilter || needsReactionMetadata) {
+            if (!needsIgnoredCiFilter) {
+              const reused = reuseEnrichedPrMetadata(envPr, task.pr);
+              if (reused !== null) return { pr: reused, fetched: true };
+            }
             const ref = parsePrTarget(envPr.url);
             if (ref !== null) {
               try {
                 const ext = await fetchExternalPrCached(ref, cache);
-                return { pr: externalPrToSummary(ext), fetched: true };
+                return { pr: mergeEnrichedEnvPr(envPr, ext), fetched: true };
               } catch (error) {
                 bb.log.warn(
-                  `GitHub ignoredCiChecks lookup for ${task.id} (${envPr.url}) failed, using env PR: ${String(error)}`,
+                  `GitHub PR enrichment for ${task.id} (${envPr.url}) failed, using env PR: ${String(error)}`,
                 );
               }
             }
@@ -2000,6 +2205,17 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           continue;
         }
         // Triggered!
+        if (!isManagerWatch && task !== null && task.workerThreadId !== null) {
+          const conflict = await findLiveMutationConflict(task);
+          if (conflict !== null) {
+            const now = Date.now();
+            store.updateWatch(watch.id, { lastCheckedAt: now, lastState: `deferred: ${conflict.reason.slice(0, 100)}` });
+            if (store.digestChanged(`defer:${task.id}`, `watch:${watch.id}:${conflict.reason}`)) {
+              store.event("watch-deferred", `${watch.id}: ${conflict.reason}`, ws.name, task.id);
+            }
+            continue;
+          }
+        }
         store.updateWatch(watch.id, {
           status: "triggered",
           lastCheckedAt: Date.now(),
@@ -2010,7 +2226,23 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         changed = true;
         const wakePrompt = `${ORCHESTRATOR_PREFIX} Watch ${watch.id} triggered (${watch.kind} ${watch.target}).\n\nObserved: ${outcome.detail}\n\nNext step: ${watch.resumePrompt}`;
         if (!isManagerWatch && task !== null && task.workerThreadId !== null) {
-          await steerOrRotateTask(task, wakePrompt, "continue", "orchestrator");
+          try {
+            await steerOrRotateTask(task, wakePrompt, "continue", "orchestrator");
+          } catch (error) {
+            if (error instanceof MutationLockError) {
+              store.updateWatch(watch.id, {
+                status: "active",
+                lastCheckedAt: Date.now(),
+                lastState: `deferred: ${error.message.slice(0, 100)}`,
+                triggeredAt: null,
+              });
+              if (store.digestChanged(`defer:${task.id}`, `watch:${watch.id}:${error.message}`)) {
+                store.event("watch-deferred", `${watch.id}: ${error.message}`, ws.name, task.id);
+              }
+              continue;
+            }
+            throw error;
+          }
         } else {
           add(ws.name, `Watch ${watch.id} triggered for ${label}: ${outcome.detail}. Next: ${watch.resumePrompt}`);
         }
@@ -2079,10 +2311,24 @@ Verify each finding against the original task contract, fix real bugs, re-run te
 
     for (const task of plan.ready) {
       try {
-        const { note } = await launchTaskWorker(task);
+        const conflict = await findLiveMutationConflict(task);
+        if (conflict !== null) {
+          if (store.digestChanged(`defer:${task.id}`, `dispatch:${conflict.reason}`)) {
+            store.event("dispatch-deferred", conflict.reason, task.workstream, task.id);
+          }
+          continue;
+        }
+        const { note } = await withMutationLock(task, () => launchTaskWorker(task));
+        store.clearDigest(`defer:${task.id}`);
         store.event("queued-task-dispatched", note, task.workstream, task.id);
         changed = true;
       } catch (error) {
+        if (error instanceof MutationLockError) {
+          if (store.digestChanged(`defer:${task.id}`, `dispatch:${error.message}`)) {
+            store.event("dispatch-deferred", error.message, task.workstream, task.id);
+          }
+          continue;
+        }
         bb.log.warn(`dispatch queued task ${task.id} failed: ${String(error)}`);
         if (store.digestChanged(`dispatch-err:${task.id}`, String(error).slice(0, 120))) {
           add(task.workstream, `Failed to dispatch queued task ${task.id} (${task.title}): ${String(error)}`);
@@ -2090,6 +2336,11 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       }
     }
     return changed;
+  }
+
+  function signatureCategory(signature: string): string {
+    const idx = signature.indexOf(":");
+    return idx === -1 ? signature : signature.slice(0, idx);
   }
 
   async function refreshActiveTasksAndReact(
@@ -2108,6 +2359,19 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       maxReactionRetries: Math.max(0, Math.round(config.maxReactionRetries)),
     };
     let changed = false;
+
+    const clearDigestPrefix = (key: string, prefix: string) => {
+      if (store.digestValue(key)?.startsWith(prefix)) store.clearDigest(key);
+    };
+
+    interface RefreshedTaskEntry extends TaskRuntimeFact {
+      task: Task;
+      pr: PrSummary | null;
+    }
+
+    // Pass 1: Refresh worker busy state, worktree branch, and PR state for all active tasks
+    // before making any reaction decisions so stacked-PR guards see consistent fresh facts.
+    const refreshedById = new Map<string, RefreshedTaskEntry>();
 
     for (const task of active) {
       try {
@@ -2141,89 +2405,239 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         const environmentId = await environmentIdFor(task);
         const env = environmentId !== null ? await bb.sdk.environments.get({ environmentId }).catch(() => null) : null;
         const envActive = env !== null && env.lifecycle.phase !== "destroyed";
-        if (!envActive && task.prUrl === null) continue;
-        const { pr, fetched } = await resolveTaskPr(task, env, externalPrCache);
-        const branch = envActive ? await worktreeBranch(env) : task.branch;
-        const nextPrUrl = pr?.url ?? task.prUrl;
-        if (
-          (fetched && JSON.stringify(pr) !== JSON.stringify(task.pr)) ||
-          nextPrUrl !== task.prUrl ||
-          branch !== task.branch
-        ) {
-          store.updateTask(task.id, {
-            ...(fetched ? { pr } : {}),
-            prUrl: nextPrUrl,
-            branch,
-          });
-          changed = true;
+        let pr: PrSummary | null = null;
+        if (envActive || task.prUrl !== null) {
+          const resolved = await resolveTaskPr(task, env, externalPrCache);
+          pr = resolved.pr;
+          const branch = envActive ? await worktreeBranch(env) : task.branch;
+          const nextPrUrl = pr?.url ?? task.prUrl;
+          if (
+            (resolved.fetched && JSON.stringify(pr) !== JSON.stringify(task.pr)) ||
+            nextPrUrl !== task.prUrl ||
+            branch !== task.branch
+          ) {
+            store.updateTask(task.id, {
+              ...(resolved.fetched ? { pr } : {}),
+              prUrl: nextPrUrl,
+              branch,
+            });
+            changed = true;
+          }
         }
-        if (pr === null) continue;
 
-        // Clear transient CI/conflict counters once clean; also reset draft_green dedupe if CI restarts.
-        if (
-          pr.checks.state === "passing" &&
-          pr.checks.passed > 0 &&
-          pr.checks.failed === 0 &&
-          pr.checks.pending === 0 &&
-          (task.reactionCounts.ci_failed ?? 0) > 0
-        ) {
-          store.resetReaction(task.id, "ci_failed");
-        }
-        if (
-          (pr.checks.state === "pending" ||
+        if (pr !== null) {
+          // Clear transient CI/conflict counters and per-category dedupe only on genuine recovery/restart
+          // (never on transient "unknown" check/mergeability states).
+          const checksCleanPassing =
+            pr.checks.state === "passing" &&
+            pr.checks.passed > 0 &&
+            pr.checks.failed === 0 &&
+            pr.checks.pending === 0;
+          if (checksCleanPassing && (task.reactionCounts.ci_failed ?? 0) > 0) {
+            store.resetReaction(task.id, "ci_failed");
+          }
+          if (checksCleanPassing || (pr.checks.state === "pending" && pr.checks.failed === 0)) {
+            store.clearDigest(`react:${task.id}:ci_failed`);
+            store.clearDigest(`pr:${task.id}:ci_failed`);
+            clearDigestPrefix(`react:${task.id}`, "ci_failed:");
+            clearDigestPrefix(`pr:${task.id}`, "ci_failed:");
+          }
+          if (
+            pr.checks.state === "pending" ||
             pr.checks.state === "failing" ||
             pr.checks.pending > 0 ||
-            pr.checks.failed > 0) &&
-          store.digestValue(`pr:${task.id}`) === `draft_green:${pr.number}`
-        ) {
-          store.clearDigest(`pr:${task.id}`);
-        }
-        if (pr.attention !== "conflicts" && pr.mergeableState !== "conflicts" && (task.reactionCounts.conflicts ?? 0) > 0) {
-          store.resetReaction(task.id, "conflicts");
+            pr.checks.failed > 0
+          ) {
+            if (store.digestValue(`pr:${task.id}:draft_green`) === `draft_green:${pr.number}`) {
+              store.clearDigest(`pr:${task.id}:draft_green`);
+            }
+            if (store.digestValue(`pr:${task.id}`) === `draft_green:${pr.number}`) {
+              store.clearDigest(`pr:${task.id}`);
+            }
+          }
+          if (
+            pr.attention !== "conflicts" &&
+            pr.mergeableState !== "conflicts" &&
+            pr.mergeableState !== null &&
+            pr.mergeableState !== undefined &&
+            pr.mergeableState !== "unknown"
+          ) {
+            if ((task.reactionCounts.conflicts ?? 0) > 0) store.resetReaction(task.id, "conflicts");
+            store.clearDigest(`react:${task.id}:conflicts`);
+            store.clearDigest(`pr:${task.id}:conflicts`);
+            clearDigestPrefix(`react:${task.id}`, "conflicts:");
+            clearDigestPrefix(`pr:${task.id}`, "conflicts:");
+          }
+          if (
+            pr.attention !== "changes_requested" &&
+            pr.reviewState !== "changes_requested" &&
+            pr.reviewState !== null &&
+            pr.reviewState !== undefined
+          ) {
+            store.clearDigest(`react:${task.id}:changes_requested`);
+            store.clearDigest(`pr:${task.id}:changes_requested`);
+            clearDigestPrefix(`react:${task.id}`, "changes_requested:");
+            clearDigestPrefix(`pr:${task.id}`, "changes_requested:");
+          }
         }
 
         const latestTask = store.task(task.id)!;
-        const decision = decidePrReaction(latestTask, pr, workerBusy, policy);
+        refreshedById.set(task.id, {
+          task: latestTask,
+          projectId: taskProjectId(latestTask),
+          workerBusy,
+          worktreePath: envActive ? (env.path ?? null) : null,
+          defaultBranch: envActive ? (env.defaultBranch ?? null) : null,
+          pr,
+        });
+      } catch (error) {
+        bb.log.warn(`reconcile refresh task ${task.id} failed: ${String(error)}`);
+      }
+    }
+
+    // Build complete workstream and global fact tables (including queued tasks so dependsOn chains see them).
+    const allFactsById = new Map<string, TaskRuntimeFact>();
+    const factsByWorkstream = new Map<string, TaskRuntimeFact[]>();
+    for (const t of store.allTasks()) {
+      const ws = store.workstream(t.workstream);
+      if (ws === undefined || ws.archived_at !== null || t.status === "dropped") continue;
+      const fact: TaskRuntimeFact = refreshedById.get(t.id) ?? {
+        task: t,
+        projectId: taskProjectId(t),
+        workerBusy: false,
+        worktreePath: null,
+        defaultBranch: null,
+      };
+      allFactsById.set(t.id, fact);
+      const list = factsByWorkstream.get(t.workstream);
+      if (list) list.push(fact);
+      else factsByWorkstream.set(t.workstream, [fact]);
+    }
+    const allFacts = [...allFactsById.values()];
+
+    // Pass 2: Evaluate reactions upstream-first so triggering a parent auto-rebase immediately
+    // marks it active and defers downstream children within the same reconcile tick.
+    const orderedActive = orderTasksUpstreamFirst([...refreshedById.values()]);
+
+    for (const entry of orderedActive) {
+      const { pr } = entry;
+      if (pr === null) continue;
+      const task = entry.task;
+      try {
+        const wsFacts = factsByWorkstream.get(task.workstream) ?? [entry];
+        const guard = evaluateStackReactionGuards(entry, wsFacts, allFacts);
+        const latestTask = store.task(task.id)!;
+        entry.task = latestTask;
+
+        const decision = decidePrReaction(latestTask, pr, entry.workerBusy, policy, {
+          deferStackTransient: guard.deferStackTransient,
+          resourceLocked: guard.resourceLocked,
+        });
         let workerAutoSteeredForReview = false;
+
+        if (guard.reason !== null) {
+          const hasDeferredCondition =
+            decision.kind === "none" &&
+            (pr.checks.state === "failing" ||
+              pr.checks.failed > 0 ||
+              pr.attention === "checks_failed" ||
+              pr.attention === "conflicts" ||
+              pr.mergeableState === "conflicts" ||
+              (guard.resourceLocked && (pr.attention === "changes_requested" || pr.reviewState === "changes_requested")));
+          if (hasDeferredCondition && store.digestChanged(`defer:${task.id}`, guard.reason)) {
+            store.event("reaction-deferred", `PR #${pr.number}: ${guard.reason}`, task.workstream, task.id);
+          }
+        } else {
+          store.clearDigest(`defer:${task.id}`);
+        }
 
         if (decision.kind === "mark-done") {
           store.updateTask(task.id, { status: "done" });
+          entry.task = store.task(task.id)!;
           store.cancelWatchesForTask(task.id, "worker");
           store.event("pr-merged", `PR #${pr.number} ${pr.url}`, task.workstream, task.id);
-          if (store.digestChanged(`pr:${task.id}`, `merged:${pr.number}`)) {
+          const mergedSig = `merged:${pr.number}`;
+          const alreadyLegacyMerged = store.digestValue(`pr:${task.id}`) === mergedSig;
+          if (store.digestChanged(`pr:${task.id}:merged`, mergedSig) && !alreadyLegacyMerged) {
             add(task.workstream, `PR #${pr.number} for ${task.id} (${task.title}) merged: ${pr.url}`);
           }
           changed = true;
           continue;
         }
 
+        const runAutoReaction = async (
+          reactionKey: "ci_failed" | "conflicts" | "changes_requested",
+          signature: string,
+          eventKind: string,
+          attempt: number,
+          maxAttempts: number,
+          phase: RunPhase,
+          msg: string,
+        ): Promise<boolean> => {
+          const reactKey = `react:${task.id}:${reactionKey}`;
+          if (store.digestValue(reactKey) === signature || store.digestValue(`react:${task.id}`) === signature) {
+            return false;
+          }
+          try {
+            await steerOrRotateTask(latestTask, msg, phase, "orchestrator", {
+              targetFact: entry,
+              prefetchedFacts: allFacts,
+            });
+          } catch (error) {
+            if (error instanceof MutationLockError) {
+              if (store.digestChanged(`defer:${task.id}`, error.message)) {
+                store.event("reaction-deferred", `PR #${pr.number}: ${error.message}`, task.workstream, task.id);
+              }
+              return false;
+            }
+            throw error;
+          }
+          store.digestChanged(reactKey, signature);
+          store.bumpReaction(task.id, reactionKey);
+          store.event(eventKind, `attempt ${attempt}/${maxAttempts} PR #${pr.number}`, task.workstream, task.id);
+          entry.workerBusy = true;
+          entry.task = store.task(task.id)!;
+          changed = true;
+          return true;
+        };
+
         if (decision.kind === "auto-fix-ci") {
-          if (store.digestChanged(`react:${task.id}`, decision.signature)) {
-            store.bumpReaction(task.id, decision.reactionKey);
-            store.event("reaction-ci-fix", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
-            const msg = `${ORCHESTRATOR_PREFIX} Automatic CI recovery (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has ${pr.checks.failed} failing check(s). Inspect the failing checks, fix the root cause (do not mask flaky infra failures; report blocked if it is pure CI infra), verify locally, push, and call ariadne_report.`;
-            await steerOrRotateTask(latestTask, msg, "fix-ci", "orchestrator");
-            changed = true;
-          }
+          const msg = `${ORCHESTRATOR_PREFIX} Automatic CI recovery (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has ${pr.checks.failed} failing check(s). Inspect the failing checks, fix the root cause (do not mask flaky infra failures; report blocked if it is pure CI infra), verify locally, push, and call ariadne_report.`;
+          await runAutoReaction(
+            decision.reactionKey,
+            decision.signature,
+            "reaction-ci-fix",
+            decision.attempt,
+            decision.maxAttempts,
+            "fix-ci",
+            msg,
+          );
         } else if (decision.kind === "auto-rebase") {
-          if (store.digestChanged(`react:${task.id}`, decision.signature)) {
-            store.bumpReaction(task.id, decision.reactionKey);
-            store.event("reaction-rebase", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
-            const msg = `${ORCHESTRATOR_PREFIX} Automatic conflict recovery (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has merge conflicts with its base branch. Merge or rebase onto the latest base branch, resolve conflicts carefully, run tests, push, and call ariadne_report.`;
-            await steerOrRotateTask(latestTask, msg, "rebase", "orchestrator");
-            changed = true;
-          }
+          const msg = `${ORCHESTRATOR_PREFIX} Automatic conflict recovery (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has merge conflicts with its base branch. Merge or rebase onto the latest base branch, resolve conflicts carefully, run tests, push, and call ariadne_report.`;
+          await runAutoReaction(
+            decision.reactionKey,
+            decision.signature,
+            "reaction-rebase",
+            decision.attempt,
+            decision.maxAttempts,
+            "rebase",
+            msg,
+          );
         } else if (decision.kind === "auto-review-feedback") {
-          if (store.digestChanged(`react:${task.id}`, decision.signature)) {
-            store.bumpReaction(task.id, decision.reactionKey);
-            store.event("reaction-review", `attempt ${decision.attempt}/${decision.maxAttempts} PR #${pr.number}`, task.workstream, task.id);
-            const msg = `${ORCHESTRATOR_PREFIX} Automatic review follow-up (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has changes requested. Read the review comments, address code feedback cleanly, run tests, push (do not post external PR comments without approval), and report a summary via ariadne_report.`;
-            await steerOrRotateTask(latestTask, msg, "review-feedback", "orchestrator");
-            workerAutoSteeredForReview = true;
-            changed = true;
-          }
+          const msg = `${ORCHESTRATOR_PREFIX} Automatic review follow-up (attempt ${decision.attempt}/${decision.maxAttempts}): PR #${pr.number} (${pr.url}) has changes requested. Read the review comments, address code feedback cleanly, run tests, push (do not post external PR comments without approval), and report a summary via ariadne_report.`;
+          workerAutoSteeredForReview = await runAutoReaction(
+            decision.reactionKey,
+            decision.signature,
+            "reaction-review",
+            decision.attempt,
+            decision.maxAttempts,
+            "review-feedback",
+            msg,
+          );
         } else if (decision.kind === "escalate") {
-          if (store.digestChanged(`pr:${task.id}`, decision.signature)) {
+          const escKey = `pr:${task.id}:${signatureCategory(decision.signature)}`;
+          const alreadyLegacySent = store.digestValue(`pr:${task.id}`) === decision.signature;
+          if (store.digestChanged(escKey, decision.signature) && !alreadyLegacySent) {
             const isPositive =
               decision.signature.startsWith("ready_to_merge:") || decision.signature.startsWith("draft_green:");
             const suffix = isPositive
@@ -2233,7 +2647,14 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           }
         }
 
-        if (config.notifyPrComments && pr.state !== "merged" && pr.state !== "closed") {
+        const taskWs = store.workstream(task.workstream);
+        const prComments = taskWs !== undefined ? store.prCommentPrefs(taskWs) : { users: true, bots: false };
+        if (
+          config.notifyPrComments &&
+          (prComments.users || prComments.bots) &&
+          pr.state !== "merged" &&
+          pr.state !== "closed"
+        ) {
           const ref = parsePrTarget(pr.url);
           if (ref !== null) {
             const prKey = `${ref.owner}/${ref.repo}#${ref.number}`;
@@ -2250,6 +2671,8 @@ Verify each finding against the original task contract, fix real bugs, re-run te
                   ignoredAuthors,
                   ignorePrAuthorComments: config.ignorePrAuthorComments,
                   ignoreSlashCommandComments: config.ignoreSlashCommandComments,
+                  allowUserComments: prComments.users,
+                  allowBotComments: prComments.bots,
                   now,
                 });
                 if (result !== null) {
@@ -2548,6 +2971,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       archived: row.archived_at !== null,
       ariadneExecution: store.ariadneExecution(row),
       workerExecution: store.workerExecution(row),
+      prComments: store.prCommentPrefs(row),
       counts: store.counts(row.name),
     };
   }
@@ -2778,8 +3202,12 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       rotate: z.boolean().optional().describe("Shorthand for action='rotate': start a fresh-context worker run on the same worktree"),
       model: z.string().optional().describe("Live model override for the worker thread (same provider)"),
       reasoningLevel: z.enum(REASONING_LEVELS).optional().describe("Live reasoning level override for the worker thread"),
+      force: z
+        .boolean()
+        .optional()
+        .describe("Override active branch/worktree lock protection if another task's status is stale"),
     }),
-    async execute({ taskId, message, action, rotate, model, reasoningLevel }, { threadId }) {
+    async execute({ taskId, message, action, rotate, model, reasoningLevel, force }, { threadId }) {
       const ws = await requireAriadne(threadId);
       if (typeof ws === "string") return errorText(ws);
       const task = store.task(taskId);
@@ -2788,7 +3216,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       try {
         if (mode === "dispatch") {
           if (task.status !== "queued") return errorText(`Task ${taskId} is ${task.status}, not queued.`);
-          const { task: launched, note } = await launchTaskWorker(task);
+          const { task: launched, note } = await withMutationLock(task, () => launchTaskWorker(task), { force });
           return `Dispatched queued task ${taskId} on @thread:${launched.workerThreadId}; ${note}.`;
         }
         if (mode === "stop") {
@@ -2837,12 +3265,19 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         const res = await steerOrRotateTask(latestTask, promptText, mode === "rotate" ? "rotate" : "continue", "ariadne", {
           forceRotate: mode === "rotate",
           senderThreadId: threadId,
+          force,
         });
         const prefix = updates.length > 0 ? `${updates.join("; ")}; ` : "";
         return res.rotated
           ? `${prefix}Rotated ${taskId} to fresh worker @thread:${res.threadId} on the same worktree.`
           : `${prefix}Steered @thread:${res.threadId} for ${taskId}.`;
       } catch (error) {
+        if (error instanceof MutationLockError) {
+          const ref = error.blockerThreadId ? ` (@thread:${error.blockerThreadId})` : "";
+          return errorText(
+            `Refused to ${mode} ${taskId} because ${error.message}${ref}. Wait for ${error.blockerTaskId} to finish, stop it first, or pass force=true if its status is stale.`,
+          );
+        }
         return errorText(error instanceof Error ? error.message : String(error));
       }
     },
@@ -2851,7 +3286,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
   bb.agents.registerTool({
     name: "ariadne_session",
     description:
-      "Control this Ariadne manager session and workstream from chat: inspect status/context, list available models, change your own model/reasoning/title/pin, compact or clear your context, update workstream worker defaults/links, tune orchestrator settings live, or detach back to a normal thread.",
+      "Control this Ariadne manager session and workstream from chat: inspect status/context, list available models, change your own model/reasoning/title/pin, toggle this thread's user/bot PR comment wake-ups, compact or clear your context, update workstream worker defaults/links, tune orchestrator settings live, or detach back to a normal thread.",
     presentation: { label: { pending: "Updating Ariadne session", completed: "Updated Ariadne session" } },
     parameters: z.object({
       action: z.enum(["status", "models", "update", "compact", "clear-context", "set-defaults", "set-config", "detach"]),
@@ -2860,6 +3295,14 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       reasoningLevel: z.enum(REASONING_LEVELS).optional().describe("For update: new reasoning level for this Ariadne thread"),
       title: z.string().max(120).optional().describe("For update: new display title for this Ariadne thread and workstream"),
       pinned: z.boolean().optional().describe("For update: pin or unpin this Ariadne thread"),
+      prCommentsUsers: z
+        .boolean()
+        .optional()
+        .describe("For update/set-defaults: wake this Ariadne thread on new user PR comments (default true)"),
+      prCommentsBots: z
+        .boolean()
+        .optional()
+        .describe("For update/set-defaults: wake this Ariadne thread on new bot PR comments (default false)"),
       workerProviderId: z.string().nullable().optional().describe("For set-defaults: default provider for new workers"),
       workerModel: z.string().nullable().optional().describe("For set-defaults: default model for new workers"),
       workerReasoningLevel: z.enum(REASONING_LEVELS).nullable().optional().describe("For set-defaults: default reasoning level for new workers"),
@@ -2900,10 +3343,12 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             readContextTokens(threadId),
           ]);
           const displayTitle = store.workstreamTitle(ws);
+          const prComments = store.prCommentPrefs(ws);
           const lines = [
             `Workstream: ${displayTitle}${displayTitle !== ws.name ? ` (id: ${ws.name})` : ""} (thread @thread:${threadId})`,
             `Session: provider=${thread?.providerId ?? "?"} model=${execOpts?.model ?? "?"} reasoning=${execOpts?.reasoningLevel ?? "?"} tier=${execOpts?.serviceTier ?? "default"} pinned=${thread?.pinnedAt !== null && thread?.pinnedAt !== undefined}`,
             `Context: ${tokens !== null ? `${tokens.toLocaleString()} tokens` : "unknown"} (auto-compact at ${config.managerCompactTokens.toLocaleString()})`,
+            `PR comment wake-ups (this thread): users=${prComments.users}, bots=${prComments.bots}${config.notifyPrComments ? "" : " (disabled globally via notifyPrComments=false)"}`,
             `Workstream worker defaults: ${JSON.stringify(store.workerExecution(ws))}`,
             `Links: ${store.links(ws).join(", ") || "none"}`,
             `Orchestrator config: reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}${config.ignoredCiChecks ? ` (ignoredCiChecks=${config.ignoredCiChecks})` : ""}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), notifyPrComments=${config.notifyPrComments} (ignoreSlashCommandComments=${config.ignoreSlashCommandComments}, ignorePrAuthorComments=${config.ignorePrAuthorComments}), workerRotateTokens=${config.workerRotateTokens}`,
@@ -2973,7 +3418,16 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             await bb.sdk.threads.unpin({ threadId });
             changes.push("pinned=false");
           }
-          if (changes.length === 0) return errorText("Pass model, reasoningLevel, title, or pinned to update.");
+          if (args.prCommentsUsers !== undefined || args.prCommentsBots !== undefined) {
+            const nextPrefs = updateWorkstreamPrComments(ws, {
+              ...(args.prCommentsUsers !== undefined ? { users: args.prCommentsUsers } : {}),
+              ...(args.prCommentsBots !== undefined ? { bots: args.prCommentsBots } : {}),
+            });
+            changes.push(`prComments(users=${nextPrefs.users}, bots=${nextPrefs.bots})`);
+          }
+          if (changes.length === 0) {
+            return errorText("Pass model, reasoningLevel, title, pinned, prCommentsUsers, or prCommentsBots to update.");
+          }
           store.event("session-updated", changes.join(", "), ws.name);
           publish();
           return `Updated Ariadne session: ${changes.join(", ")}. Model/reasoning changes apply starting on the next turn.`;
@@ -3016,7 +3470,14 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             store.updateWorkstream(ws.name, { links: merged });
             notes.push(`links=${merged.length}`);
           }
-          if (notes.length === 0) return errorText("Specify worker defaults or link changes.");
+          if (args.prCommentsUsers !== undefined || args.prCommentsBots !== undefined) {
+            const nextPrefs = updateWorkstreamPrComments(ws, {
+              ...(args.prCommentsUsers !== undefined ? { users: args.prCommentsUsers } : {}),
+              ...(args.prCommentsBots !== undefined ? { bots: args.prCommentsBots } : {}),
+            });
+            notes.push(`prComments(users=${nextPrefs.users}, bots=${nextPrefs.bots})`);
+          }
+          if (notes.length === 0) return errorText("Specify worker defaults, link changes, or PR comment toggles.");
           store.event("workstream-defaults-updated", notes.join("; "), ws.name);
           publish();
           return `Updated workstream "${ws.name}": ${notes.join("; ")}.`;
@@ -3028,6 +3489,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           }
           config = await settings.experimental_set(args.configPatch);
           store.event("config-updated", JSON.stringify(args.configPatch), ws.name);
+          publish();
           kickReconciler();
           return `Updated orchestrator settings: ${JSON.stringify(args.configPatch)}.`;
         }
@@ -3880,6 +4342,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
   bb.rpc.register(rpcContract, {
     overview: async () => ({
       workstreams: await Promise.all(store.workstreams().map(workstreamView)),
+      notifyPrCommentsGlobal: config.notifyPrComments,
     }),
     projects: async () => {
       const projects = await bb.sdk.projects.list({ includePersonal: true });
@@ -3892,9 +4355,17 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     },
     agent_defaults_get: async () => getAgentDefaults(),
     agent_defaults_set: async (next) => setAgentDefaults(next),
-    workstream_create: async ({ name, projectId, links, ariadne, worker }) => ({
-      ariadneThreadId: await createWorkstream(name, projectId, links, { ariadne, worker }),
+    workstream_create: async ({ name, projectId, links, ariadne, worker, prComments }) => ({
+      ariadneThreadId: await createWorkstream(name, projectId, links, { ariadne, worker, prComments }),
     }),
+    workstream_pr_comments_set: async ({ name, users, bots }) => {
+      const ws = store.workstream(name);
+      if (ws === undefined) throw new Error(`No workstream ${name}.`);
+      return updateWorkstreamPrComments(ws, {
+        ...(users !== undefined ? { users } : {}),
+        ...(bots !== undefined ? { bots } : {}),
+      });
+    },
     workstream_archive: async ({ name }) => {
       const ws = store.workstream(name);
       if (ws === undefined) throw new Error(`No workstream ${name}.`);
@@ -3926,14 +4397,14 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       const task = store.task(taskId);
       if (task === undefined) throw new Error(`No task ${taskId}.`);
       if (task.status !== "queued") throw new Error(`Task ${taskId} is ${task.status}, not queued.`);
-      const { note } = await launchTaskWorker(task);
+      const { note } = await withMutationLock(task, () => launchTaskWorker(task));
       return { ok: true, detail: `Dispatched ${task.title}; ${note}.` };
     },
     task_rotate: async ({ taskId, reason }) => {
       const task = store.task(taskId);
       if (task === undefined) throw new Error(`No task ${taskId}.`);
       const instruction = reason?.trim() || "Continue from the current worktree state and latest handoff.";
-      const res = await rotateTaskWorker(task, instruction, "rotate", "orchestrator");
+      const res = await withMutationLock(task, () => rotateTaskWorker(task, instruction, "rotate", "orchestrator"));
       return { ok: true, detail: `Rotated ${task.title} to run #${res.runNumber} (${res.threadId}).` };
     },
     task_verify: async ({ taskId, focus }) => {
@@ -4181,6 +4652,51 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           async run() {
             await reconcileOnce();
             return { exitCode: 0, stdout: "Reconciled." };
+          },
+        }),
+        "pr-comments": cliCommand({
+          summary: "Show or toggle per-workstream PR comment wake-ups for users and bots",
+          positionals: [{ name: "workstream", description: "Workstream name (defaults to invoking Ariadne thread)", required: false }],
+          options: {
+            users: { type: "string", description: "Wake on user PR comments: on|off" },
+            bots: { type: "string", description: "Wake on bot PR comments: on|off" },
+          },
+          async run(input, ctx) {
+            const ws = input.positionals.workstream
+              ? store.workstream(input.positionals.workstream)
+              : ctx.threadId
+                ? store.workstreamByAriadne(ctx.threadId)
+                : undefined;
+            if (ws === undefined) {
+              throw new PluginCliError("no workstream", {
+                code: "missing_workstream",
+                hint: "Pass a workstream name or run inside an Ariadne thread.",
+              });
+            }
+            const parseOnOff = (raw: string | undefined, flag: string): boolean | undefined => {
+              if (raw === undefined) return undefined;
+              const v = raw.trim().toLowerCase();
+              if (v === "on" || v === "true" || v === "1") return true;
+              if (v === "off" || v === "false" || v === "0") return false;
+              throw new PluginCliError(`invalid ${flag}: ${raw}`, {
+                code: "invalid_toggle",
+                hint: "Use on or off (or true/false).",
+              });
+            };
+            const users = parseOnOff(input.options.users, "--users");
+            const bots = parseOnOff(input.options.bots, "--bots");
+            const prefs =
+              users !== undefined || bots !== undefined
+                ? updateWorkstreamPrComments(ws, {
+                    ...(users !== undefined ? { users } : {}),
+                    ...(bots !== undefined ? { bots } : {}),
+                  })
+                : store.prCommentPrefs(ws);
+            const globalNote = config.notifyPrComments ? "" : " (global notifyPrComments=false)";
+            return {
+              exitCode: 0,
+              stdout: `${ws.name}: users=${prefs.users ? "on" : "off"} bots=${prefs.bots ? "on" : "off"}${globalNote}`,
+            };
           },
         }),
         notes: cliCommand({

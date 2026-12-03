@@ -29,6 +29,9 @@ function seed(store: ReturnType<typeof memoryStore>["store"], name: string, aria
   store.writeNote(name, "overview", "body", ariadne);
   store.event("worker-spawned", worker, name, task.id);
   store.digestChanged(`pr:${task.id}`, "open");
+  store.digestChanged(`pr:${task.id}:ci_failed`, "ci_failed:1:sha1:1");
+  store.digestChanged(`react:${task.id}:conflicts`, "conflicts:1:sha1");
+  store.digestChanged(`defer:${task.id}`, "upstream busy");
   store.logStaging({ workstream: name, workerThreadId: worker, taskId: task.id, service: "svc", branch: "b", purpose: "p" });
   return task;
 }
@@ -52,6 +55,9 @@ test("deleting a workstream removes its tasks, runs, watches, turn state and not
   assert.equal(count(db, "note_revisions WHERE workstream = ?", "gone"), 0);
   assert.equal(count(db, "events WHERE workstream = ?", "gone"), 0);
   assert.equal(count(db, "digest_state WHERE key = ?", `pr:${gone.id}`), 0);
+  assert.equal(count(db, "digest_state WHERE key = ?", `pr:${gone.id}:ci_failed`), 0);
+  assert.equal(count(db, "digest_state WHERE key = ?", `react:${gone.id}:conflicts`), 0);
+  assert.equal(count(db, "digest_state WHERE key = ?", `defer:${gone.id}`), 0);
   assert.equal(count(db, "staging_log WHERE workstream = ?", "gone"), 1);
 
   assert.ok(store.workstream("kept"));
@@ -61,6 +67,9 @@ test("deleting a workstream removes its tasks, runs, watches, turn state and not
   assert.equal(count(db, "turn_state WHERE worker_thread_id = ?", "thr_w2"), 1);
   assert.equal(store.notes("kept").length, 1);
   assert.equal(count(db, "digest_state WHERE key = ?", `pr:${kept.id}`), 1);
+  assert.equal(count(db, "digest_state WHERE key = ?", `pr:${kept.id}:ci_failed`), 1);
+  assert.equal(count(db, "digest_state WHERE key = ?", `react:${kept.id}:conflicts`), 1);
+  assert.equal(count(db, "digest_state WHERE key = ?", `defer:${kept.id}`), 1);
 });
 
 test("deleting is idempotent and frees the name", () => {
@@ -152,6 +161,7 @@ test("migrating an existing v0 database preserves existing workstreams, tasks, n
   assert.equal(store.activeWatches("legacy").length, 1);
   assert.equal(store.watch(w.id)?.status, "active");
   assert.equal(store.workstreamTitle(store.workstream("legacy")!), "legacy");
+  assert.deepEqual(store.prCommentPrefs(store.workstream("legacy")!), { users: true, bots: false });
 });
 
 test("workstream display title defaults to name and updates cleanly", () => {
@@ -213,4 +223,30 @@ test("watches support owner and null taskId for workstream-level manager watches
   assert.equal(store.watch(workerWatch.id)?.status, "cancelled");
   assert.equal(store.watch(mgrTaskWatch.id)?.status, "active");
   assert.equal(store.watch(wsWatch.id)?.status, "active");
+});
+
+test("workstreams persist per-thread user/bot PR comment toggles and clear only scoped cursors", () => {
+  const { store } = memoryStore();
+  store.insertWorkstream("default-ws", "thr_a1", "proj", []);
+  store.insertWorkstream("bots-only", "thr_a2", "proj", [], { prComments: { users: false, bots: true } });
+
+  assert.deepEqual(store.prCommentPrefs(store.workstream("default-ws")!), { users: true, bots: false });
+  assert.deepEqual(store.prCommentPrefs(store.workstream("bots-only")!), { users: false, bots: true });
+
+  store.updateWorkstream("default-ws", { prComments: { bots: true } });
+  assert.deepEqual(store.prCommentPrefs(store.workstream("default-ws")!), { users: true, bots: true });
+
+  store.updateWorkstream("default-ws", { prComments: { users: false, bots: false } });
+  assert.deepEqual(store.prCommentPrefs(store.workstream("default-ws")!), { users: false, bots: false });
+
+  const t1 = store.insertTask({ workstream: "default-ws", title: "t1", links: [], workerThreadId: "thr_w1", environmentId: null });
+  const t2 = store.insertTask({ workstream: "bots-only", title: "t2", links: [], workerThreadId: "thr_w2", environmentId: null });
+  store.digestChanged(`pr-comments:${t1.id}`, '{"prKey":"o/r#1"}');
+  store.digestChanged(`pr:${t1.id}`, "open");
+  store.digestChanged(`pr-comments:${t2.id}`, '{"prKey":"o/r#2"}');
+
+  store.clearPrCommentCursorsForWorkstream("default-ws");
+  assert.equal(store.digestValue(`pr-comments:${t1.id}`), null);
+  assert.equal(store.digestValue(`pr:${t1.id}`), "open");
+  assert.equal(store.digestValue(`pr-comments:${t2.id}`), '{"prKey":"o/r#2"}');
 });
