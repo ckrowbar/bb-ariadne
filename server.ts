@@ -74,12 +74,15 @@ import {
 } from "./src/reactions.ts";
 import { computeTaskAttention, findDependencyCycle, isDependencySatisfied, planQueuedDispatch } from "./src/scheduler.ts";
 import {
+  envPrNeedsReactionMetadata,
   evaluateWatch,
   type ExternalPrState,
   externalPrToSummary,
   type GitHubPrRef,
+  mergeEnrichedEnvPr,
   parsePrTarget,
   parseTimerTarget,
+  reuseEnrichedPrMetadata,
   shouldNotifyStalledWatch,
 } from "./src/watches.ts";
 
@@ -1859,7 +1862,24 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     if (env !== null && env.lifecycle.phase !== "destroyed") {
       try {
         const envPr = prSummary(await bb.sdk.environments.pullRequest({ environmentId: env.id }));
-        if (envPr !== null) return { pr: envPr, fetched: true };
+        if (envPr !== null) {
+          if (envPrNeedsReactionMetadata(envPr)) {
+            const reused = reuseEnrichedPrMetadata(envPr, task.pr);
+            if (reused !== null) return { pr: reused, fetched: true };
+            const ref = parsePrTarget(envPr.url);
+            if (ref !== null) {
+              try {
+                const ext = await fetchExternalPrCached(ref, cache);
+                return { pr: mergeEnrichedEnvPr(envPr, ext), fetched: true };
+              } catch (error) {
+                bb.log.warn(
+                  `GitHub reaction-metadata enrichment for ${task.id} (${envPr.url}) failed, using env PR: ${String(error)}`,
+                );
+              }
+            }
+          }
+          return { pr: envPr, fetched: true };
+        }
       } catch (error) {
         if (task.prUrl === null) throw error;
         bb.log.warn(`environment PR lookup for ${task.id} failed, trying prUrl fallback: ${String(error)}`);

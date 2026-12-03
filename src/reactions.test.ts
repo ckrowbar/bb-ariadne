@@ -206,21 +206,113 @@ test("decidePrReaction dedupes CI, conflict, and review signatures by headSha an
 
   const c1 = decidePrReaction(
     { status: "in-review", reactionCounts: { conflicts: 2 } },
-    makePr({ attention: "conflicts", mergeableState: "conflicts", headSha: "sha-a", updatedAt: "2026-12-01T10:00:00Z" }),
+    makePr({
+      attention: "conflicts",
+      mergeableState: "conflicts",
+      headSha: "sha-a",
+      baseBranch: "main",
+      updatedAt: "2026-12-01T10:00:00Z",
+    }),
     false,
     defaultPolicy,
   );
   const c2 = decidePrReaction(
     { status: "in-review", reactionCounts: { conflicts: 2 } },
-    makePr({ attention: "conflicts", mergeableState: "conflicts", headSha: "sha-a", updatedAt: "2026-12-01T10:10:00Z" }),
+    makePr({
+      attention: "conflicts",
+      mergeableState: "conflicts",
+      headSha: "sha-a",
+      baseBranch: "main",
+      updatedAt: "2026-12-01T10:10:00Z",
+    }),
+    false,
+    defaultPolicy,
+  );
+  const cRetarget = decidePrReaction(
+    { status: "in-review", reactionCounts: { conflicts: 2 } },
+    makePr({
+      attention: "conflicts",
+      mergeableState: "conflicts",
+      headSha: "sha-a",
+      baseBranch: "feat/parent",
+      updatedAt: "2026-12-01T10:12:00Z",
+    }),
+    false,
+    defaultPolicy,
+  );
+  const cNewCommit = decidePrReaction(
+    { status: "in-review", reactionCounts: { conflicts: 2 } },
+    makePr({
+      attention: "conflicts",
+      mergeableState: "conflicts",
+      headSha: "sha-b",
+      baseBranch: "main",
+      updatedAt: "2026-12-01T10:15:00Z",
+    }),
     false,
     defaultPolicy,
   );
   assert.equal(c1.kind, "escalate");
   assert.equal(c2.kind, "escalate");
-  if (c1.kind === "escalate" && c2.kind === "escalate") {
-    assert.equal(c1.signature, "conflicts:42:sha-a");
+  assert.equal(cRetarget.kind, "escalate");
+  assert.equal(cNewCommit.kind, "escalate");
+  if (
+    c1.kind === "escalate" &&
+    c2.kind === "escalate" &&
+    cRetarget.kind === "escalate" &&
+    cNewCommit.kind === "escalate"
+  ) {
+    assert.equal(c1.signature, "conflicts:42:sha-a:main");
     assert.equal(c2.signature, c1.signature);
+    assert.notEqual(cRetarget.signature, c1.signature);
+    assert.notEqual(cNewCommit.signature, c1.signature);
+  }
+
+  // changes_requested keys on monotonic latest review ID, not updatedAt or headSha
+  // (pushing a fix commit before the reviewer re-reviews must NOT re-trigger on the old review).
+  const r1 = decidePrReaction(
+    { status: "in-review", reactionCounts: {} },
+    makePr({
+      attention: "changes_requested",
+      reviewState: "changes_requested",
+      headSha: "sha-a",
+      latestChangesRequestedId: "101",
+      updatedAt: "2026-12-01T10:00:00Z",
+    }),
+    false,
+    defaultPolicy,
+  );
+  const rAfterPush = decidePrReaction(
+    { status: "in-review", reactionCounts: {} },
+    makePr({
+      attention: "changes_requested",
+      reviewState: "changes_requested",
+      headSha: "sha-b",
+      latestChangesRequestedId: "101",
+      updatedAt: "2026-12-01T10:05:00Z",
+    }),
+    false,
+    defaultPolicy,
+  );
+  const rNewReview = decidePrReaction(
+    { status: "in-review", reactionCounts: {} },
+    makePr({
+      attention: "changes_requested",
+      reviewState: "changes_requested",
+      headSha: "sha-b",
+      latestChangesRequestedId: "108",
+      updatedAt: "2026-12-01T10:10:00Z",
+    }),
+    false,
+    defaultPolicy,
+  );
+  assert.equal(r1.kind, "escalate");
+  assert.equal(rAfterPush.kind, "escalate");
+  assert.equal(rNewReview.kind, "escalate");
+  if (r1.kind === "escalate" && rAfterPush.kind === "escalate" && rNewReview.kind === "escalate") {
+    assert.equal(r1.signature, "changes_requested:42:101");
+    assert.equal(rAfterPush.signature, r1.signature);
+    assert.equal(rNewReview.signature, "changes_requested:42:108");
   }
 });
 

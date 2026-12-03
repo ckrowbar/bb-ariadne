@@ -91,7 +91,9 @@ export function decidePrReaction(
   }
 
   if (!parked && !deferStack && !resourceLocked && (pr.attention === "conflicts" || pr.mergeableState === "conflicts")) {
-    const signature = `conflicts:${pr.number}:${headPart}`;
+    const basePart = pr.baseBranch?.trim() ?? "";
+    const signature =
+      basePart !== "" ? `conflicts:${pr.number}:${headPart}:${basePart}` : `conflicts:${pr.number}:${headPart}`;
     const used = task.reactionCounts.conflicts ?? 0;
     if (policy.autoReactConflicts && used < policy.maxReactionRetries) {
       return {
@@ -109,7 +111,8 @@ export function decidePrReaction(
   }
 
   if (!parked && !resourceLocked && (pr.attention === "changes_requested" || pr.reviewState === "changes_requested")) {
-    const signature = `changes_requested:${pr.number}:${headPart}`;
+    const reviewPart = pr.latestChangesRequestedId?.trim() ?? "";
+    const signature = `changes_requested:${pr.number}:${reviewPart}`;
     const used = task.reactionCounts.changes_requested ?? 0;
     if (policy.autoReactReviews && used < policy.maxReactionRetries) {
       return {
