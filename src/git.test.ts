@@ -82,11 +82,32 @@ test("summarizeGitHubPr deduplicates re-run check-runs, merges commit statuses, 
     },
     null,
     null,
-    [{ state: "CHANGES_REQUESTED", user: { login: "bob" } }],
+    [
+      { id: 101, state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T10:00:00Z", user: { login: "bob" } },
+      { id: 105, state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T10:05:00Z", user: { login: "carol" } },
+      { id: 106, state: "COMMENTED", submitted_at: "2026-12-01T10:06:00Z", user: { login: "carol" } },
+      { id: 110, state: "APPROVED", submitted_at: "2026-12-01T10:10:00Z", user: { login: "carol" } },
+    ],
   );
   assert.equal(conflicted.checksState, "unknown");
   assert.equal(conflicted.mergeableState, "conflicts");
   assert.equal(conflicted.reviewState, "changes_requested");
+  // Stays monotonic at max CHANGES_REQUESTED review id (105) even after carol approves while bob stays blocking.
+  assert.equal(conflicted.latestChangesRequestedId, "105");
+  assert.equal(state.latestChangesRequestedId, null);
+
+  const timestampFallback = summarizeGitHubPr(
+    {
+      number: 44,
+      html_url: "https://github.com/acme/docs/pull/44",
+      state: "open",
+    },
+    null,
+    null,
+    [{ state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T11:00:00Z", user: { login: "dave" } }],
+  );
+  assert.equal(timestampFallback.reviewState, "changes_requested");
+  assert.equal(timestampFallback.latestChangesRequestedId, "2026-12-01T11:00:00Z");
 });
 
 test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short-circuits merged PRs", async () => {
@@ -105,7 +126,8 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
           draft: true,
           updated_at: "2026-11-30T21:00:00Z",
           mergeable: true,
-          head: { sha: "abc123" },
+          head: { sha: "abc123", ref: "feat/child" },
+          base: { ref: "feat/parent" },
         }),
         { status: 200 },
       );
@@ -139,6 +161,9 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
   }) as typeof fetch;
 
   const openPr = await fetchGitHubPr({ owner: "acme", repo: "app", number: 10 }, "echo fake-token", fakeFetch);
+  assert.equal(openPr.headSha, "abc123");
+  assert.equal(openPr.headBranch, "feat/child");
+  assert.equal(openPr.baseBranch, "feat/parent");
   assert.equal(openPr.checksState, "failing");
   assert.equal(openPr.passedCount, 1);
   assert.equal(openPr.failedCount, 1);
@@ -149,6 +174,225 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
   const mergedPr = await fetchGitHubPr({ owner: "acme", repo: "app", number: 11 }, "echo fake-token", fakeFetch);
   assert.equal(mergedPr.state, "merged");
   assert.equal(calls.length, 1);
+});
+
+test("summarizeGitHubPr guards partial check fetches, deduplicates commit statuses, and treats expected/unknown states as pending", () => {
+  const basePr = {
+    number: 50,
+    title: "Check rollup",
+    html_url: "https://github.com/acme/app/pull/50",
+    state: "open",
+    merged: false,
+    draft: false,
+  };
+
+  // Partial fetch failure (statuses failed while check-runs passed) must stay unknown, never passing.
+  const missingStatuses = summarizeGitHubPr(
+    basePr,
+    [{ id: 1, name: "lint", status: "completed", conclusion: "success" }],
+    null,
+    [],
+  );
+  assert.equal(missingStatuses.checksState, "unknown");
+  assert.equal(missingStatuses.passedCount, 1);
+
+  // Observed failure still surfaces immediately even when the other endpoint failed.
+  const failedPartial = summarizeGitHubPr(
+    basePr,
+    [{ id: 1, name: "lint", status: "completed", conclusion: "failure" }],
+    null,
+    [],
+  );
+  assert.equal(failedPartial.checksState, "failing");
+  assert.equal(failedPartial.failedCount, 1);
+
+  // Observed pending check still surfaces when the other endpoint failed.
+  const pendingPartial = summarizeGitHubPr(
+    basePr,
+    [{ id: 1, name: "lint", status: "in_progress", conclusion: null }],
+    null,
+    [],
+  );
+  assert.equal(pendingPartial.checksState, "pending");
+
+  // Truncated pagination cannot resolve to passing or no_checks.
+  const truncated = summarizeGitHubPr(
+    basePr,
+    [{ id: 1, name: "lint", status: "completed", conclusion: "success" }],
+    [{ context: "ci/status", state: "success" }],
+    [],
+    { checksIncomplete: true },
+  );
+  assert.equal(truncated.checksState, "unknown");
+
+  // Deduplicate commit statuses by context (latest timestamp/id wins) and treat expected/unknown as pending.
+  const deduped = summarizeGitHubPr(
+    basePr,
+    [],
+    [
+      { id: 10, context: "ci/status", state: "failure", updated_at: "2026-12-01T10:00:00Z" },
+      { id: 11, context: "ci/status", state: "success", updated_at: "2026-12-01T10:05:00Z" },
+      { id: 12, context: "ci/expected", state: "expected" },
+      { id: 13, context: "ci/mystery", state: "queued" },
+    ],
+    [],
+  );
+  assert.equal(deduped.checksState, "pending");
+  assert.equal(deduped.passedCount, 1);
+  assert.equal(deduped.failedCount, 0);
+  assert.equal(deduped.pendingCount, 2);
+  assert.deepEqual(deduped.pendingNames, ["ci/expected", "ci/mystery"]);
+
+  // CheckRun-only repo with empty statuses passes cleanly; zero checks overall reports no_checks.
+  const checkRunsOnly = summarizeGitHubPr(
+    basePr,
+    [{ id: 1, name: "test", status: "completed", conclusion: "success" }],
+    [],
+    [],
+  );
+  assert.equal(checkRunsOnly.checksState, "passing");
+
+  const emptyChecks = summarizeGitHubPr(basePr, [], [], []);
+  assert.equal(emptyChecks.checksState, "no_checks");
+});
+
+test("fetchGitHubPr paginates check-runs and commit statuses, guards partial failures, and blocks untrusted Link hosts", async () => {
+  const seenUrls: string[] = [];
+  const paginatedFetch = (async (input: string | URL) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url.endsWith("/pulls/20")) {
+      return new Response(
+        JSON.stringify({
+          number: 20,
+          html_url: "https://github.com/acme/app/pull/20",
+          state: "open",
+          merged: false,
+          head: { sha: "sha20" },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/commits/sha20/check-runs") && !url.includes("page=2")) {
+      return new Response(
+        JSON.stringify({ check_runs: [{ id: 1, name: "lint", status: "completed", conclusion: "success" }] }),
+        {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repos/acme/app/commits/sha20/check-runs?per_page=100&filter=latest&page=2>; rel="next"',
+          },
+        },
+      );
+    }
+    if (url.includes("/commits/sha20/check-runs") && url.includes("page=2")) {
+      return new Response(
+        JSON.stringify({ check_runs: [{ id: 2, name: "unit", status: "completed", conclusion: "success" }] }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/commits/sha20/status") && !url.includes("page=2")) {
+      return new Response(
+        JSON.stringify({ statuses: [{ id: 10, context: "ci/lint", state: "success" }] }),
+        {
+          status: 200,
+          headers: {
+            link: '<https://api.github.com/repos/acme/app/commits/sha20/status?per_page=100&page=2>; rel="next"',
+          },
+        },
+      );
+    }
+    if (url.includes("/commits/sha20/status") && url.includes("page=2")) {
+      return new Response(
+        JSON.stringify({ statuses: [{ id: 11, context: "ci/deploy", state: "pending" }] }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/pulls/20/reviews")) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  const paginated = await fetchGitHubPr({ owner: "acme", repo: "app", number: 20 }, "echo fake-token", paginatedFetch);
+  assert.equal(paginated.checksState, "pending");
+  assert.equal(paginated.passedCount, 3);
+  assert.equal(paginated.pendingCount, 1);
+  assert.deepEqual(paginated.pendingNames, ["ci/deploy"]);
+  assert.ok(seenUrls.some((u) => u.includes("check-runs?per_page=100&filter=latest")));
+  assert.ok(seenUrls.some((u) => u.includes("status?per_page=100")));
+
+  // Partial HTTP 500 on /status must resolve to unknown rather than passing.
+  const partialErrorFetch = (async (input: string | URL) => {
+    const url = String(input);
+    if (url.endsWith("/pulls/21")) {
+      return new Response(
+        JSON.stringify({
+          number: 21,
+          html_url: "https://github.com/acme/app/pull/21",
+          state: "open",
+          merged: false,
+          head: { sha: "sha21" },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/commits/sha21/check-runs")) {
+      return new Response(
+        JSON.stringify({ check_runs: [{ id: 1, name: "label", status: "completed", conclusion: "success" }] }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/commits/sha21/status")) {
+      return new Response("internal error", { status: 500 });
+    }
+    if (url.includes("/pulls/21/reviews")) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  const partialError = await fetchGitHubPr({ owner: "acme", repo: "app", number: 21 }, "echo fake-token", partialErrorFetch);
+  assert.equal(partialError.checksState, "unknown");
+  assert.equal(partialError.passedCount, 1);
+
+  // Untrusted Link header host is never fetched and marks the rollup unknown.
+  const evilUrls: string[] = [];
+  const untrustedLinkFetch = (async (input: string | URL) => {
+    const url = String(input);
+    evilUrls.push(url);
+    if (url.endsWith("/pulls/22")) {
+      return new Response(
+        JSON.stringify({
+          number: 22,
+          html_url: "https://github.com/acme/app/pull/22",
+          state: "open",
+          merged: false,
+          head: { sha: "sha22" },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/commits/sha22/check-runs")) {
+      return new Response(
+        JSON.stringify({ check_runs: [{ id: 1, name: "lint", status: "completed", conclusion: "success" }] }),
+        {
+          status: 200,
+          headers: { link: '<https://evil.example/steal-token?page=2>; rel="next"' },
+        },
+      );
+    }
+    if (url.includes("/commits/sha22/status")) {
+      return new Response(JSON.stringify({ statuses: [] }), { status: 200 });
+    }
+    if (url.includes("/pulls/22/reviews")) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  const untrusted = await fetchGitHubPr({ owner: "acme", repo: "app", number: 22 }, "echo fake-token", untrustedLinkFetch);
+  assert.equal(untrusted.checksState, "unknown");
+  assert.equal(evilUrls.some((u) => u.includes("evil.example")), false);
 });
 
 test("parseIgnoredAuthors, isBotAuthor, parseLinkHeaderUrl, and shouldPollPrComments handle filtering and polling gates", () => {

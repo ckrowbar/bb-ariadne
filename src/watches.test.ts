@@ -3,10 +3,13 @@ import { test } from "node:test";
 import type { Task, Watch } from "./contract.ts";
 import { EMPTY_EXECUTION } from "./execution.ts";
 import {
+  envPrNeedsReactionMetadata,
   evaluateWatch,
   externalPrToSummary,
+  mergeEnrichedEnvPr,
   parsePrTarget,
   parseTimerTarget,
+  reuseEnrichedPrMetadata,
   shouldNotifyStalledWatch,
   type WatchEvalContext,
 } from "./watches.ts";
@@ -205,19 +208,23 @@ test("evaluateWatch includes pending and failing check names and truncates long 
 });
 
 test("externalPrToSummary derives attention states consistently", () => {
-  assert.equal(
-    externalPrToSummary({
-      number: 1,
-      url: "https://github.com/o/r/pull/1",
-      state: "open",
-      draft: true,
-      checksState: "passing",
-      passedCount: 3,
-      failedCount: 0,
-      pendingCount: 0,
-    }).attention,
-    "draft",
-  );
+  const draftSummary = externalPrToSummary({
+    number: 1,
+    url: "https://github.com/o/r/pull/1",
+    state: "open",
+    draft: true,
+    checksState: "passing",
+    passedCount: 3,
+    failedCount: 0,
+    pendingCount: 0,
+    headSha: "deadbeef",
+    headBranch: "feat/child",
+    baseBranch: "feat/parent",
+  });
+  assert.equal(draftSummary.attention, "draft");
+  assert.equal(draftSummary.headSha, "deadbeef");
+  assert.equal(draftSummary.headBranch, "feat/child");
+  assert.equal(draftSummary.baseBranch, "feat/parent");
   assert.equal(
     externalPrToSummary({
       number: 2,
@@ -258,6 +265,96 @@ test("externalPrToSummary derives attention states consistently", () => {
     }).attention,
     "merged",
   );
+  assert.equal(
+    externalPrToSummary({
+      number: 5,
+      url: "https://github.com/o/r/pull/5",
+      state: "open",
+      draft: false,
+      checksState: "passing",
+      passedCount: 0,
+      failedCount: 0,
+      pendingCount: 0,
+      reviewState: "approved",
+    }).attention,
+    "open",
+  );
+  assert.equal(
+    externalPrToSummary({
+      number: 6,
+      url: "https://github.com/o/r/pull/6",
+      state: "open",
+      draft: false,
+      checksState: "passing",
+      passedCount: 2,
+      failedCount: 1,
+      pendingCount: 0,
+      reviewState: "approved",
+    }).attention,
+    "checks_failed",
+  );
+});
+
+test("evaluateWatch pr-checks guards empty and contradictory rollups and checks failures first", async () => {
+  const task = makeTask();
+  const pw = makeWatch({ kind: "pr-checks", target: "acme/app#77" });
+
+  const emptyPassing = await evaluateWatch(
+    pw,
+    task,
+    baseCtx({
+      fetchExternalPr: async () => ({
+        number: 77,
+        url: "https://github.com/acme/app/pull/77",
+        state: "open",
+        checksState: "passing",
+        failedCount: 0,
+        pendingCount: 0,
+        passedCount: 0,
+      }),
+    }),
+  );
+  assert.equal(emptyPassing.status, "pending");
+  assert.equal(emptyPassing.state, "checks no_checks (0 pending)");
+
+  const contradictoryPending = await evaluateWatch(
+    pw,
+    task,
+    baseCtx({
+      fetchExternalPr: async () => ({
+        number: 77,
+        url: "https://github.com/acme/app/pull/77",
+        state: "open",
+        checksState: "passing",
+        failedCount: 0,
+        pendingCount: 1,
+        passedCount: 1,
+        pendingNames: ["ci/status"],
+      }),
+    }),
+  );
+  assert.equal(contradictoryPending.status, "pending");
+  assert.equal(contradictoryPending.state, "checks pending (1 pending: ci/status)");
+
+  const failureFirst = await evaluateWatch(
+    pw,
+    task,
+    baseCtx({
+      fetchExternalPr: async () => ({
+        number: 77,
+        url: "https://github.com/acme/app/pull/77",
+        state: "open",
+        checksState: "passing",
+        failedCount: 1,
+        pendingCount: 0,
+        passedCount: 2,
+        failedNames: ["ci/build"],
+      }),
+    }),
+  );
+  assert.equal(failureFirst.status, "triggered");
+  assert.equal(failureFirst.state, "failing");
+  assert.match(failureFirst.detail, /1 failed: ci\/build;/);
 });
 
 test("shouldNotifyStalledWatch only flags long-pending active pr-checks and command watches", () => {
@@ -274,3 +371,96 @@ test("shouldNotifyStalledWatch only flags long-pending active pr-checks and comm
   assert.equal(shouldNotifyStalledWatch({ status: "triggered", kind: "pr-checks", createdAt: created }, at30m, 30), false);
   assert.equal(shouldNotifyStalledWatch({ status: "active", kind: "pr-checks", createdAt: created }, at30m, 0), false);
 });
+
+test("envPrNeedsReactionMetadata, reuseEnrichedPrMetadata, and mergeEnrichedEnvPr preserve atomic GitHub metadata cleanly", () => {
+  const baseEnvPr = {
+    number: 88,
+    title: "Add feature",
+    url: "https://github.com/acme/app/pull/88",
+    state: "open",
+    attention: "checks_failed",
+    checks: { state: "failing", passed: 2, failed: 1, pending: 0 },
+    headBranch: "feat/x",
+    baseBranch: "main",
+    updatedAt: "2026-12-01T10:00:00Z",
+    reviewState: "none",
+    mergeableState: "mergeable",
+  };
+
+  assert.equal(envPrNeedsReactionMetadata(baseEnvPr), true);
+  assert.equal(
+    envPrNeedsReactionMetadata({
+      ...baseEnvPr,
+      attention: "open",
+      checks: { state: "passing", passed: 3, failed: 0, pending: 0 },
+    }),
+    false,
+  );
+  assert.equal(envPrNeedsReactionMetadata({ ...baseEnvPr, state: "merged" }), false);
+
+  const enriched = mergeEnrichedEnvPr(baseEnvPr, {
+    number: 88,
+    url: baseEnvPr.url,
+    state: "open",
+    draft: false,
+    checksState: "failing",
+    passedCount: 2,
+    failedCount: 1,
+    pendingCount: 0,
+    failedNames: ["unit-tests"],
+    headSha: "sha-1",
+    headBranch: "feat/x",
+    baseBranch: "main",
+    updatedAt: "2026-12-01T10:01:00Z",
+    reviewState: "none",
+    latestChangesRequestedId: null,
+    mergeableState: null,
+  });
+  assert.equal(enriched.headSha, "sha-1");
+  assert.deepEqual(enriched.checks.failedNames, ["unit-tests"]);
+  assert.equal(enriched.mergeableState, "mergeable", "preserves envPr mergeability when REST returns null");
+  assert.equal(enriched.updatedAt, "2026-12-01T10:01:00Z");
+
+  // Reuses cached metadata while envPr is unchanged or behind cached updatedAt.
+  const reused = reuseEnrichedPrMetadata(baseEnvPr, enriched);
+  assert.equal(reused?.headSha, "sha-1");
+  assert.deepEqual(reused?.checks.failedNames, ["unit-tests"]);
+
+  // Cache misses when updatedAt advances or checks/baseBranch/reviewState change.
+  assert.equal(
+    reuseEnrichedPrMetadata({ ...baseEnvPr, updatedAt: "2026-12-01T10:02:00Z" }, enriched),
+    null,
+  );
+  assert.equal(
+    reuseEnrichedPrMetadata({ ...baseEnvPr, baseBranch: "feat/parent" }, enriched),
+    null,
+  );
+  assert.equal(
+    reuseEnrichedPrMetadata({ ...baseEnvPr, reviewState: "changes_requested" }, enriched),
+    null,
+  );
+
+  // If GitHub REST is already ahead (new commit pending, 0 failures), stale envPr checks_failed is cleared atomically.
+  const aheadPending = mergeEnrichedEnvPr(baseEnvPr, {
+    number: 88,
+    url: baseEnvPr.url,
+    state: "open",
+    draft: false,
+    checksState: "pending",
+    passedCount: 0,
+    failedCount: 0,
+    pendingCount: 2,
+    pendingNames: ["unit-tests", "lint"],
+    headSha: "sha-2",
+    headBranch: "feat/x",
+    baseBranch: "main",
+    updatedAt: "2026-12-01T10:05:00Z",
+    reviewState: "none",
+    mergeableState: "mergeable",
+  });
+  assert.equal(aheadPending.headSha, "sha-2");
+  assert.equal(aheadPending.checks.state, "pending");
+  assert.equal(aheadPending.checks.failed, 0);
+  assert.equal(aheadPending.attention, "open");
+});
+

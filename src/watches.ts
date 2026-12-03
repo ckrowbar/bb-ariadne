@@ -20,8 +20,12 @@ export interface ExternalPrState {
   passedCount: number;
   pendingNames?: string[];
   failedNames?: string[];
+  headSha?: string | null;
+  headBranch?: string | null;
+  baseBranch?: string | null;
   updatedAt?: string | null;
   reviewState?: string | null;
+  latestChangesRequestedId?: string | null;
   mergeableState?: string | null;
 }
 
@@ -31,13 +35,18 @@ export function externalPrToSummary(pr: ExternalPrState): PrSummary {
     attention = pr.state;
   } else if (pr.mergeableState === "conflicts") {
     attention = "conflicts";
-  } else if (pr.checksState === "failing") {
+  } else if (pr.checksState === "failing" || pr.failedCount > 0) {
     attention = "checks_failed";
   } else if (pr.reviewState === "changes_requested") {
     attention = "changes_requested";
   } else if (pr.draft) {
     attention = "draft";
-  } else if (pr.reviewState === "approved" && pr.checksState === "passing") {
+  } else if (
+    pr.reviewState === "approved" &&
+    pr.checksState === "passing" &&
+    pr.passedCount > 0 &&
+    pr.pendingCount === 0
+  ) {
     attention = "ready_to_merge";
   } else {
     attention = "open";
@@ -57,9 +66,131 @@ export function externalPrToSummary(pr: ExternalPrState): PrSummary {
       ...(pr.pendingNames && pr.pendingNames.length > 0 ? { pendingNames: pr.pendingNames } : {}),
       ...(pr.failedNames && pr.failedNames.length > 0 ? { failedNames: pr.failedNames } : {}),
     },
+    headSha: pr.headSha ?? null,
+    headBranch: pr.headBranch ?? null,
+    baseBranch: pr.baseBranch ?? null,
     updatedAt: pr.updatedAt ?? null,
     reviewState: pr.reviewState ?? null,
+    latestChangesRequestedId: pr.latestChangesRequestedId ?? null,
     mergeableState: pr.mergeableState ?? null,
+  };
+}
+
+export function envPrNeedsReactionMetadata(pr: PrSummary): boolean {
+  if (pr.state === "merged" || pr.state === "closed") return false;
+  return (
+    pr.checks.state === "failing" ||
+    pr.checks.failed > 0 ||
+    pr.attention === "checks_failed" ||
+    pr.attention === "conflicts" ||
+    pr.mergeableState === "conflicts" ||
+    pr.attention === "changes_requested" ||
+    pr.reviewState === "changes_requested"
+  );
+}
+
+export function reuseEnrichedPrMetadata(envPr: PrSummary, cached: PrSummary | null): PrSummary | null {
+  if (cached === null || cached.url !== envPr.url || !cached.headSha) return null;
+  if (!envPr.updatedAt || !cached.updatedAt || envPr.updatedAt > cached.updatedAt) return null;
+  if (
+    envPr.checks.state !== cached.checks.state ||
+    envPr.checks.failed !== cached.checks.failed ||
+    envPr.checks.passed !== cached.checks.passed ||
+    envPr.checks.pending !== cached.checks.pending
+  ) {
+    return null;
+  }
+  if ((envPr.mergeableState ?? null) !== (cached.mergeableState ?? null)) return null;
+  if ((envPr.reviewState ?? null) !== (cached.reviewState ?? null)) return null;
+  if ((envPr.baseBranch ?? null) !== (cached.baseBranch ?? null)) return null;
+  return {
+    ...envPr,
+    headSha: cached.headSha,
+    headBranch: envPr.headBranch ?? cached.headBranch ?? null,
+    baseBranch: envPr.baseBranch ?? cached.baseBranch ?? null,
+    updatedAt: cached.updatedAt,
+    latestChangesRequestedId: cached.latestChangesRequestedId ?? null,
+    checks: {
+      ...envPr.checks,
+      ...(cached.checks.pendingNames && cached.checks.pendingNames.length > 0
+        ? { pendingNames: cached.checks.pendingNames }
+        : {}),
+      ...(cached.checks.failedNames && cached.checks.failedNames.length > 0
+        ? { failedNames: cached.checks.failedNames }
+        : {}),
+    },
+  };
+}
+
+export function mergeEnrichedEnvPr(envPr: PrSummary, ext: ExternalPrState): PrSummary {
+  const isDraft = ext.draft !== undefined ? ext.draft : envPr.state === "draft" || envPr.attention === "draft";
+  const state = ext.state !== "open" ? ext.state : isDraft ? "draft" : "open";
+  const mergeableState = ext.mergeableState ?? envPr.mergeableState ?? null;
+  const reviewState = ext.reviewState ?? envPr.reviewState ?? null;
+  const checks =
+    ext.checksState !== "unknown"
+      ? {
+          state: ext.checksState,
+          passed: ext.passedCount,
+          failed: ext.failedCount,
+          pending: ext.pendingCount,
+          ...(ext.pendingNames && ext.pendingNames.length > 0 ? { pendingNames: ext.pendingNames } : {}),
+          ...(ext.failedNames && ext.failedNames.length > 0 ? { failedNames: ext.failedNames } : {}),
+        }
+      : {
+          ...envPr.checks,
+          ...(ext.pendingNames && ext.pendingNames.length > 0 ? { pendingNames: ext.pendingNames } : {}),
+          ...(ext.failedNames && ext.failedNames.length > 0 ? { failedNames: ext.failedNames } : {}),
+        };
+
+  let attention: string;
+  if (state === "merged" || state === "closed") {
+    attention = state;
+  } else if (mergeableState === "conflicts") {
+    attention = "conflicts";
+  } else if (checks.state === "failing" || checks.failed > 0) {
+    attention = "checks_failed";
+  } else if (reviewState === "changes_requested") {
+    attention = "changes_requested";
+  } else if (isDraft) {
+    attention = "draft";
+  } else if (
+    reviewState === "approved" &&
+    checks.state === "passing" &&
+    checks.passed > 0 &&
+    checks.pending === 0
+  ) {
+    attention = "ready_to_merge";
+  } else if (
+    envPr.attention === "checks_failed" ||
+    envPr.attention === "conflicts" ||
+    envPr.attention === "changes_requested"
+  ) {
+    attention = "open";
+  } else {
+    attention = envPr.attention;
+  }
+
+  const updatedAt =
+    ext.updatedAt && envPr.updatedAt
+      ? ext.updatedAt > envPr.updatedAt
+        ? ext.updatedAt
+        : envPr.updatedAt
+      : (ext.updatedAt ?? envPr.updatedAt ?? null);
+
+  return {
+    ...envPr,
+    title: ext.title && ext.title.trim() !== "" ? ext.title : envPr.title,
+    state,
+    attention,
+    checks,
+    headSha: ext.headSha ?? envPr.headSha ?? null,
+    headBranch: ext.headBranch ?? envPr.headBranch ?? null,
+    baseBranch: ext.baseBranch ?? envPr.baseBranch ?? null,
+    updatedAt,
+    reviewState,
+    latestChangesRequestedId: ext.latestChangesRequestedId ?? null,
+    mergeableState,
   };
 }
 
@@ -240,14 +371,7 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
       if (state === "merged" || state === "closed") {
         return { status: "triggered", state, detail: `PR is already ${state}: ${url}` };
       }
-      if (checksState === "passing") {
-        return {
-          status: "triggered",
-          state: "passing",
-          detail: `PR checks passed (${passedCount} passed): ${url}`,
-        };
-      }
-      if (checksState === "failing") {
+      if (checksState === "failing" || failedCount > 0) {
         const failedList = formatCheckNames(failedNames);
         const failedPart = failedList !== "" ? `${failedCount} failed: ${failedList}; ` : `${failedCount} failed, `;
         return {
@@ -256,9 +380,17 @@ export async function evaluateWatch(watch: Watch, task: Task | null, ctx: WatchE
           detail: `PR checks failed (${failedPart}${passedCount} passed, ${pendingCount} pending): ${url}`,
         };
       }
+      if (checksState === "passing" && passedCount > 0 && pendingCount === 0) {
+        return {
+          status: "triggered",
+          state: "passing",
+          detail: `PR checks passed (${passedCount} passed): ${url}`,
+        };
+      }
+      const displayState = checksState === "passing" ? (pendingCount > 0 ? "pending" : "no_checks") : checksState;
       const pendingList = formatCheckNames(pendingNames);
       const pendingPart = pendingList !== "" ? `${pendingCount} pending: ${pendingList}` : `${pendingCount} pending`;
-      return { status: "pending", state: `checks ${checksState} (${pendingPart})` };
+      return { status: "pending", state: `checks ${displayState} (${pendingPart})` };
     }
 
     case "command": {

@@ -75,8 +75,12 @@ const prSchema = z.object({
     pendingNames: z.array(z.string()).optional(),
     failedNames: z.array(z.string()).optional(),
   }),
+  headSha: z.string().nullable().optional(),
+  headBranch: z.string().nullable().optional(),
+  baseBranch: z.string().nullable().optional(),
   updatedAt: z.string().nullable().optional(),
   reviewState: z.string().nullable().optional(),
+  latestChangesRequestedId: z.string().nullable().optional(),
   mergeableState: z.string().nullable().optional(),
 });
 export type PrSummary = z.infer<typeof prSchema>;
