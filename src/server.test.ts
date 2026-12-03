@@ -47,10 +47,13 @@ function makeHarness(overrides?: {
     settings: {
       reconcileSeconds: 60,
       autoReactCi: true,
+      ignoredCiChecks: "",
       autoReactConflicts: true,
       autoReactReviews: false,
       notifyPrComments: false,
       ignoredCommentAuthors: "",
+      ignoreSlashCommandComments: true,
+      ignorePrAuthorComments: false,
       githubTokenCommand: "echo fake-token",
       maxReactionRetries: 2,
       verifyByDefault: true,
@@ -2677,6 +2680,382 @@ test("per-workstream PR comment toggles independently control user and bot wake-
   } finally {
     globalThis.fetch = realFetch;
   }
+
+  await harness.lifecycle.dispose();
+});
+
+test("ignoredCiChecks filters approval gates and draft-only rules in autoReactCi and pr-checks watches", async () => {
+  const realFetch = globalThis.fetch;
+  let isDraft = true;
+  let failedCheckName = "merge-gate";
+  let prFetches = 0;
+
+  globalThis.fetch = (async (input: string | URL) => {
+    const url = String(input);
+    if (url.endsWith("/pulls/301")) {
+      prFetches++;
+      return new Response(
+        JSON.stringify({
+          number: 301,
+          title: "Docs guide",
+          html_url: "https://github.com/acme/docs/pull/301",
+          state: "open",
+          draft: isDraft,
+          merged: false,
+          mergeable: true,
+          updated_at: isDraft ? "2026-12-01T10:00:00Z" : "2026-12-01T10:05:00Z",
+          user: { login: "alice", type: "User" },
+          head: { sha: "deadbeef301" },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/commits/deadbeef301/check-runs")) {
+      return new Response(
+        JSON.stringify({
+          check_runs: [
+            { id: 1, name: "lint", status: "completed", conclusion: "success" },
+            { id: 2, name: failedCheckName, status: "completed", conclusion: "failure" },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/commits/deadbeef301/status")) {
+      return new Response(
+        JSON.stringify({ statuses: [{ id: 10, context: "docs-approval", state: "pending" }] }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/pulls/301/reviews")) {
+      return new Response("[]", { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const { bb, harness, prByEnv } = makeHarness({
+      settings: {
+        githubTokenCommand: "echo fake-token",
+        autoReactCi: true,
+        ignoredCiChecks: "docs-approval, draft:merge-gate",
+      },
+    });
+    await plugin(bb);
+
+    const ws = (await harness.behavior.callRpc("workstream_create", {
+      name: "ci-filter-ws",
+      projectId: "proj_p",
+      links: [],
+    })) as { ariadneThreadId: string };
+
+    await harness.behavior.callAgentTool(
+      "ariadne_spawn_worker",
+      { title: "Update guide", prompt: "Edit guide", verifyMode: "off" },
+      { threadId: ws.ariadneThreadId },
+    );
+    let board = (await harness.behavior.callRpc("board", { workstream: "ci-filter-ws" })) as {
+      tasks: { id: string; workerThreadId: string; environmentId: string; status: string; pr: { checks: { state: string } } | null }[];
+    };
+    const task = board.tasks[0]!;
+
+    await harness.behavior.callAgentTool(
+      "ariadne_report",
+      { status: "pr-opened", prUrl: "https://github.com/acme/docs/pull/301", note: "Opened draft PR" },
+      { threadId: task.workerThreadId },
+    );
+
+    // Environment PR rollup only sees aggregate failure (1 failed, 1 pending), with no check names.
+    prByEnv.set(task.environmentId, {
+      number: 301,
+      title: "Docs guide",
+      url: "https://github.com/acme/docs/pull/301",
+      state: "open",
+      attention: "checks_failed",
+      checks: { state: "failing", passedCount: 1, failedCount: 1, pendingCount: 1 },
+      updatedAt: "2026-12-01T10:00:00Z",
+    });
+
+    await harness.behavior.callAgentTool(
+      "ariadne_watch",
+      { kind: "pr-checks", target: "self", taskId: task.id, resumePrompt: "Check green status" },
+      { threadId: ws.ariadneThreadId },
+    );
+
+    const sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+
+    assert.equal(prFetches, 1, "re-evaluates via GitHub API once per tick (shared cache between watch and task refresh)");
+    const sends = harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore);
+    // Worker must NOT be auto-steered for CI failure.
+    assert.equal(
+      sends.filter((s) => (s[0] as { threadId: string }).threadId === task.workerThreadId).length,
+      0,
+      "ignored checks must not trigger autoReactCi",
+    );
+    // Watch triggers as passing and manager gets draft_green notice instead of CI failure.
+    const mgrTexts = sends
+      .filter((s) => (s[0] as { threadId: string }).threadId === ws.ariadneThreadId)
+      .map((s) => (s[0] as { input: { text: string }[] }).input[0]!.text);
+    assert.ok(mgrTexts.some((t) => t.includes("PR checks passed (1 passed)")), mgrTexts.join("\n"));
+    assert.ok(mgrTexts.some((t) => t.includes("Draft PR #301 checks are passing")), mgrTexts.join("\n"));
+
+    board = (await harness.behavior.callRpc("board", { workstream: "ci-filter-ws" })) as typeof board;
+    assert.equal(board.tasks[0]!.pr?.checks.state, "passing");
+
+    // Once the PR leaves draft, draft:merge-gate is enforced again -> autoReactCi steers worker.
+    isDraft = false;
+    failedCheckName = "merge-gate";
+    const sendsBeforeReady = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    const workerSteers = harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBeforeReady)
+      .filter((s) => (s[0] as { threadId: string }).threadId === task.workerThreadId);
+    assert.equal(workerSteers.length, 1, "non-draft PR enforces draft:-scoped rule as a real CI failure");
+
+    // Live status and set-config expose ignoredCiChecks cleanly.
+    const statusOut = String(
+      await harness.behavior.callAgentTool("ariadne_session", { action: "status" }, { threadId: ws.ariadneThreadId }),
+    );
+    assert.match(statusOut, /ignoredCiChecks=docs-approval, draft:merge-gate/);
+    await harness.lifecycle.dispose();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("notifyPrComments filters slash-command comments by default and optionally filters PR author comments", async () => {
+  const realFetch = globalThis.fetch;
+  let stage: "seed" | "slash-only" | "author-and-human" = "seed";
+  let prMetaCalls = 0;
+
+  globalThis.fetch = (async (input: string | URL) => {
+    const url = String(input);
+    if (url.endsWith("/pulls/402")) {
+      prMetaCalls++;
+      return new Response(
+        JSON.stringify({
+          number: 402,
+          html_url: "https://github.com/acme/app/pull/402",
+          state: "open",
+          user: { login: "pr-owner", type: "User" },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/issues/402/comments")) {
+      const items =
+        stage === "seed"
+          ? [{ id: 1, user: { login: "alice", type: "User" }, body: "Initial", created_at: "2026-12-01T09:00:00Z" }]
+          : stage === "slash-only"
+            ? [
+                { id: 1, user: { login: "alice", type: "User" }, body: "Initial", created_at: "2026-12-01T09:00:00Z" },
+                { id: 2, user: { login: "pr-owner", type: "User" }, body: "/merge -c", created_at: "2026-12-01T10:01:00Z" },
+                { id: 3, user: { login: "bob", type: "User" }, body: "/review", created_at: "2026-12-01T10:02:00Z" },
+              ]
+            : [
+                { id: 3, user: { login: "bob", type: "User" }, body: "/review", created_at: "2026-12-01T10:02:00Z" },
+                { id: 4, user: { login: "pr-owner", type: "User" }, body: "Self note for later", created_at: "2026-12-01T10:05:00Z" },
+                { id: 5, user: { login: "reviewer", type: "User" }, body: "Please rename this helper", created_at: "2026-12-01T10:06:00Z" },
+              ];
+      return new Response(JSON.stringify(items), { status: 200 });
+    }
+    return new Response("[]", { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const { bb, harness, prByEnv } = makeHarness({
+      settings: {
+        notifyPrComments: true,
+        githubTokenCommand: "echo fake-token",
+      },
+    });
+    await plugin(bb);
+
+    const ws = (await harness.behavior.callRpc("workstream_create", {
+      name: "comment-filter-ws",
+      projectId: "proj_p",
+      links: [],
+    })) as { ariadneThreadId: string };
+
+    await harness.behavior.callAgentTool(
+      "ariadne_spawn_worker",
+      { title: "Add helper", prompt: "Build helper", verifyMode: "off" },
+      { threadId: ws.ariadneThreadId },
+    );
+    const board = (await harness.behavior.callRpc("board", { workstream: "comment-filter-ws" })) as {
+      tasks: { id: string; workerThreadId: string; environmentId: string }[];
+    };
+    const task = board.tasks[0]!;
+    await harness.behavior.callAgentTool(
+      "ariadne_report",
+      { status: "pr-opened", prUrl: "https://github.com/acme/app/pull/402", note: "Opened PR" },
+      { threadId: task.workerThreadId },
+    );
+    prByEnv.set(task.environmentId, {
+      number: 402,
+      title: "Add helper",
+      url: "https://github.com/acme/app/pull/402",
+      state: "open",
+      attention: "open",
+      checks: { state: "passing", passedCount: 1, failedCount: 0, pendingCount: 0 },
+      updatedAt: "2026-12-01T09:00:00Z",
+    });
+
+    // Seed silently.
+    let sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore).length, 0);
+    assert.equal(prMetaCalls, 0, "default ignorePrAuthorComments=false skips /pulls/:n lookup");
+
+    // Slash commands (/merge -c, /review) do not wake Ariadne by default.
+    stage = "slash-only";
+    prByEnv.set(task.environmentId, { ...prByEnv.get(task.environmentId)!, updatedAt: "2026-12-01T10:02:00Z" });
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore).length, 0);
+
+    // Enable ignorePrAuthorComments live via ariadne_session -> filters pr-owner but wakes on reviewer.
+    await harness.behavior.callAgentTool(
+      "ariadne_session",
+      { action: "set-config", configPatch: { ignorePrAuthorComments: true } },
+      { threadId: ws.ariadneThreadId },
+    );
+    stage = "author-and-human";
+    prByEnv.set(task.environmentId, { ...prByEnv.get(task.environmentId)!, updatedAt: "2026-12-01T10:06:00Z" });
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+
+    assert.equal(prMetaCalls, 1, "resolves prAuthor once via /pulls/:n when enabled");
+    const wakeTexts = harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBefore)
+      .filter((s) => (s[0] as { threadId: string }).threadId === ws.ariadneThreadId)
+      .map((s) => (s[0] as { input: { text: string }[] }).input[0]!.text);
+    assert.equal(wakeTexts.length, 1);
+    assert.match(wakeTexts[0]!, /@reviewer/);
+    assert.match(wakeTexts[0]!, /Please rename this helper/);
+    assert.ok(!wakeTexts[0]!.includes("pr-owner"), wakeTexts[0]);
+
+    await harness.lifecycle.dispose();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("command watch on a task with a non-local env path warns on registration and runs cleanly via local fallback", async () => {
+  const { bb, harness, envs } = makeHarness();
+  await plugin(bb);
+
+  const ws = (await harness.behavior.callRpc("workstream_create", {
+    name: "remote-cmd-ws",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Remote worker task", prompt: "Run remotely", verifyMode: "off" },
+    { threadId: ws.ariadneThreadId },
+  );
+  const board = (await harness.behavior.callRpc("board", { workstream: "remote-cmd-ws" })) as {
+    tasks: { id: string; environmentId: string }[];
+  };
+  const task = board.tasks[0]!;
+
+  // Simulate a remote BB machine worktree path that does not exist on the local server host.
+  envs.set(task.environmentId, {
+    ...envs.get(task.environmentId)!,
+    path: "/nonexistent-remote-host/worktrees/remote-task-123",
+  });
+
+  const regMsg = String(
+    await harness.behavior.callAgentTool(
+      "ariadne_watch",
+      {
+        kind: "command",
+        target: "printf 'ready-from-fallback'",
+        taskId: task.id,
+        resumePrompt: "Continue after command succeeds",
+      },
+      { threadId: ws.ariadneThreadId },
+    ),
+  );
+  assert.match(regMsg, /Watch w_[a-z0-9]+ registered/);
+  assert.match(regMsg, /not local here/i);
+
+  const sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+  await harness.behavior.runCli(["reconcile"]);
+
+  const afterBoard = (await harness.behavior.callRpc("board", { workstream: "remote-cmd-ws" })) as {
+    tasks: { watches: { kind: string; status: string; lastState: string | null }[] }[];
+  };
+  assert.equal(afterBoard.tasks[0]!.watches[0]!.status, "triggered");
+  assert.equal(afterBoard.tasks[0]!.watches[0]!.lastState, "ok");
+
+  const mgrTexts = harness.inspection.sdk
+    .callsTo("threads.send")
+    .slice(sendsBefore)
+    .filter((s) => (s[0] as { threadId: string }).threadId === ws.ariadneThreadId)
+    .map((s) => (s[0] as { input: { text: string }[] }).input[0]!.text);
+  assert.ok(mgrTexts.some((t) => t.includes("ready-from-fallback")), mgrTexts.join("\n"));
+
+  await harness.lifecycle.dispose();
+});
+
+test("ariadne_task_update refreshes stale PR state when marking a task done and board omits checks for merged PRs", async () => {
+  const { bb, harness, prByEnv } = makeHarness();
+  await plugin(bb);
+
+  const ws = (await harness.behavior.callRpc("workstream_create", {
+    name: "done-pr-refresh-ws",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Ship feature", prompt: "Implement feature", verifyMode: "off" },
+    { threadId: ws.ariadneThreadId },
+  );
+  const board0 = (await harness.behavior.callRpc("board", { workstream: "done-pr-refresh-ws" })) as {
+    tasks: { id: string; environmentId: string }[];
+  };
+  const task = board0.tasks[0]!;
+
+  // First reconcile caches an open/pending PR snapshot on the task.
+  prByEnv.set(task.environmentId, {
+    number: 512,
+    title: "Ship feature",
+    url: "https://github.com/acme/app/pull/512",
+    state: "open",
+    attention: "open",
+    checks: { state: "pending", passedCount: 1, failedCount: 0, pendingCount: 1 },
+  });
+  await harness.behavior.runCli(["reconcile"]);
+
+  // PR merges before the next reconciler tick, and Ariadne immediately marks the task done.
+  prByEnv.set(task.environmentId, {
+    number: 512,
+    title: "Ship feature",
+    url: "https://github.com/acme/app/pull/512",
+    state: "merged",
+    attention: "merged",
+    checks: { state: "pending", passedCount: 1, failedCount: 0, pendingCount: 1 },
+  });
+  await harness.behavior.callAgentTool(
+    "ariadne_task_update",
+    { taskId: task.id, status: "done", summary: "Merged" },
+    { threadId: ws.ariadneThreadId },
+  );
+
+  const boardOut = String(
+    await harness.behavior.callAgentTool("ariadne_board", {}, { threadId: ws.ariadneThreadId }),
+  );
+  assert.match(boardOut, /\[done\]/);
+  assert.match(boardOut, /PR #512 merged https:\/\/github\.com\/acme\/app\/pull\/512/);
+  assert.ok(!boardOut.includes("checks pending"), boardOut);
 
   await harness.lifecycle.dispose();
 });

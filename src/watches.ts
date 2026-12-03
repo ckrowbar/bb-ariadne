@@ -24,6 +24,7 @@ export interface ExternalPrState {
   headBranch?: string | null;
   baseBranch?: string | null;
   updatedAt?: string | null;
+  author?: string | null;
   reviewState?: string | null;
   latestChangesRequestedId?: string | null;
   mergeableState?: string | null;
@@ -70,6 +71,7 @@ export function externalPrToSummary(pr: ExternalPrState): PrSummary {
     headBranch: pr.headBranch ?? null,
     baseBranch: pr.baseBranch ?? null,
     updatedAt: pr.updatedAt ?? null,
+    author: pr.author ?? null,
     reviewState: pr.reviewState ?? null,
     latestChangesRequestedId: pr.latestChangesRequestedId ?? null,
     mergeableState: pr.mergeableState ?? null,
@@ -109,6 +111,7 @@ export function reuseEnrichedPrMetadata(envPr: PrSummary, cached: PrSummary | nu
     headBranch: envPr.headBranch ?? cached.headBranch ?? null,
     baseBranch: envPr.baseBranch ?? cached.baseBranch ?? null,
     updatedAt: cached.updatedAt,
+    author: cached.author ?? envPr.author ?? null,
     latestChangesRequestedId: cached.latestChangesRequestedId ?? null,
     checks: {
       ...envPr.checks,
@@ -188,6 +191,7 @@ export function mergeEnrichedEnvPr(envPr: PrSummary, ext: ExternalPrState): PrSu
     headBranch: ext.headBranch ?? envPr.headBranch ?? null,
     baseBranch: ext.baseBranch ?? envPr.baseBranch ?? null,
     updatedAt,
+    author: ext.author ?? envPr.author ?? null,
     reviewState,
     latestChangesRequestedId: ext.latestChangesRequestedId ?? null,
     mergeableState,

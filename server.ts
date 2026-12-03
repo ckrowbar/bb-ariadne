@@ -50,9 +50,11 @@ import {
   fetchGitHubPr,
   fetchGitHubPrComments,
   formatPrCommentsDigest,
+  isExistingLocalDir,
   originUrl,
   parseGitHubRemote,
   parseIgnoredAuthors,
+  parseIgnoredCiChecks,
   type PrCommentCursor,
   refreshBase,
   runCheckCommand,
@@ -233,6 +235,13 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Automatically steer the task worker when PR checks fail, up to maxReactionRetries.",
       default: true,
     },
+    ignoredCiChecks: {
+      type: "string",
+      label: "Ignored CI checks",
+      description:
+        "Comma-separated check/status names or * globs to ignore in CI rollups, watches and auto-fix (prefix with draft: to ignore only on draft PRs).",
+      default: "",
+    },
     autoReactConflicts: {
       type: "boolean",
       label: "Auto-rebase merge conflicts",
@@ -258,6 +267,20 @@ export default async function plugin(bb: BbPluginApi) {
       description:
         "Comma-separated GitHub logins (users or bots) whose PR comments will never wake Ariadne, even when enabled for a workstream.",
       default: "",
+    },
+    ignoreSlashCommandComments: {
+      type: "boolean",
+      label: "Ignore slash-command PR comments",
+      description:
+        "Ignore short issue comments containing only bot slash commands (such as /merge or /review) when notifying Ariadne of PR comments.",
+      default: true,
+    },
+    ignorePrAuthorComments: {
+      type: "boolean",
+      label: "Ignore PR author's own comments",
+      description:
+        "When enabled, comments left by the PR author will not wake Ariadne (keep disabled to allow self-review prompts).",
+      default: false,
     },
     maxReactionRetries: {
       type: "number",
@@ -1847,7 +1870,13 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     const key = `${ref.owner}/${ref.repo}#${ref.number}`;
     const existing = cache?.get(key);
     if (existing !== undefined) return existing;
-    const promise = fetchGitHubPr(ref, config.githubTokenCommand);
+    const ignoredCiChecks = parseIgnoredCiChecks(config.ignoredCiChecks);
+    const promise = fetchGitHubPr(
+      ref,
+      config.githubTokenCommand,
+      fetch,
+      ignoredCiChecks.length > 0 ? { ignoredCiChecks } : undefined,
+    );
     cache?.set(key, promise);
     return promise;
   }
@@ -1869,6 +1898,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       }
       return {
         prKey: parsed.prKey,
+        ...(typeof parsed.prAuthor === "string" && parsed.prAuthor.trim() !== "" ? { prAuthor: parsed.prAuthor.trim() } : {}),
         prUpdatedAt: typeof parsed.prUpdatedAt === "string" ? parsed.prUpdatedAt : null,
         lastPolledAt: parsed.lastPolledAt,
         lastIssueCommentId: parsed.lastIssueCommentId,
@@ -1887,13 +1917,29 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     env: Awaited<ReturnType<typeof bb.sdk.environments.get>> | null,
     cache?: Map<string, Promise<ExternalPrState>>,
   ): Promise<{ pr: PrSummary | null; fetched: boolean }> {
+    const hasIgnoredCiChecks = parseIgnoredCiChecks(config.ignoredCiChecks).length > 0;
     if (env !== null && env.lifecycle.phase !== "destroyed") {
       try {
         const envPr = prSummary(await bb.sdk.environments.pullRequest({ environmentId: env.id }));
         if (envPr !== null) {
-          if (envPrNeedsReactionMetadata(envPr)) {
-            const reused = reuseEnrichedPrMetadata(envPr, task.pr);
-            if (reused !== null) return { pr: reused, fetched: true };
+          // BB's environment PR summary omits check names, headSha, and review IDs.
+          // Enrich via GitHub REST when ignoredCiChecks may filter failing/pending checks
+          // or when an open PR is in an actionable reaction state.
+          const needsIgnoredCiFilter =
+            hasIgnoredCiChecks &&
+            envPr.state !== "merged" &&
+            envPr.state !== "closed" &&
+            (envPr.attention === "checks_failed" ||
+              envPr.checks.state === "failing" ||
+              envPr.checks.state === "pending" ||
+              envPr.checks.failed > 0 ||
+              envPr.checks.pending > 0);
+          const needsReactionMetadata = envPrNeedsReactionMetadata(envPr);
+          if (needsIgnoredCiFilter || needsReactionMetadata) {
+            if (!needsIgnoredCiFilter) {
+              const reused = reuseEnrichedPrMetadata(envPr, task.pr);
+              if (reused !== null) return { pr: reused, fetched: true };
+            }
             const ref = parsePrTarget(envPr.url);
             if (ref !== null) {
               try {
@@ -1901,7 +1947,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
                 return { pr: mergeEnrichedEnvPr(envPr, ext), fetched: true };
               } catch (error) {
                 bb.log.warn(
-                  `GitHub reaction-metadata enrichment for ${task.id} (${envPr.url}) failed, using env PR: ${String(error)}`,
+                  `GitHub PR enrichment for ${task.id} (${envPr.url}) failed, using env PR: ${String(error)}`,
                 );
               }
             }
@@ -2063,10 +2109,11 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       runCommand: async (task: Task | null, command: string) => {
         const environmentId = task !== null ? await environmentIdFor(task) : null;
         const env = environmentId ? await bb.sdk.environments.get({ environmentId }).catch(() => null) : null;
+        const envCwd = env !== null && env.lifecycle.phase !== "destroyed" ? env.path : null;
         const ws = task !== null ? store.workstream(task.workstream) : undefined;
-        const fallbackPath = ws ? (await projectSource(ws.project_id).catch(() => null))?.path ?? process.cwd() : process.cwd();
-        const cwd = env?.path ?? fallbackPath;
-        return runCheckCommand(cwd, command);
+        const projectId = task?.projectId ?? ws?.project_id ?? null;
+        const projectPath = projectId ? (await projectSource(projectId).catch(() => null))?.path ?? null : null;
+        return runCheckCommand(envCwd, command, 30_000, [projectPath]);
       },
     };
 
@@ -2116,8 +2163,8 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         ...evalCtx,
         runCommand: async (t: Task | null, command: string) => {
           if (t !== null) return evalCtx.runCommand(t, command);
-          const fallbackPath = (await projectSource(ws.project_id).catch(() => null))?.path ?? process.cwd();
-          return runCheckCommand(fallbackPath, command);
+          const projectPath = (await projectSource(ws.project_id).catch(() => null))?.path ?? null;
+          return runCheckCommand(projectPath, command);
         },
       };
 
@@ -2619,8 +2666,11 @@ Verify each finding against the original task contract, fix real bugs, re-run te
                 const ignoredAuthors = parseIgnoredAuthors(config.ignoredCommentAuthors);
                 const result = await fetchGitHubPrComments(ref, cursor, {
                   prUpdatedAt: pr.updatedAt ?? null,
+                  prAuthor: pr.author ?? null,
                   tokenCommand: config.githubTokenCommand,
                   ignoredAuthors,
+                  ignorePrAuthorComments: config.ignorePrAuthorComments,
+                  ignoreSlashCommandComments: config.ignoreSlashCommandComments,
                   allowUserComments: prComments.users,
                   allowBotComments: prComments.bots,
                   now,
@@ -3114,7 +3164,25 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         const cycle = findDependencyCycle(wsTasks, taskId, dependsOn);
         if (cycle !== null) return errorText(`Dependency cycle rejected: ${cycle.join(" -> ")}.`);
       }
-      store.updateTask(taskId, { ...changes, ...(dependsOn !== undefined ? { dependsOn } : {}) });
+      const updated = store.updateTask(taskId, { ...changes, ...(dependsOn !== undefined ? { dependsOn } : {}) })!;
+      const prUrlChanged = changes.prUrl !== undefined && changes.prUrl !== task.prUrl;
+      const prAlreadyTerminal = !prUrlChanged && (updated.pr?.state === "merged" || updated.pr?.state === "closed");
+      if (
+        (changes.status === "done" || (updated.status === "done" && prUrlChanged)) &&
+        (updated.pr !== null || updated.prUrl !== null) &&
+        !prAlreadyTerminal
+      ) {
+        try {
+          const environmentId = await environmentIdFor(updated);
+          const env = environmentId !== null ? await bb.sdk.environments.get({ environmentId }).catch(() => null) : null;
+          const { pr, fetched } = await resolveTaskPr(updated, env);
+          if (fetched && pr !== null) {
+            store.updateTask(taskId, { pr, prUrl: pr.url });
+          }
+        } catch (error) {
+          bb.log.warn(`PR refresh on done for ${taskId} failed: ${String(error)}`);
+        }
+      }
       store.event("task-updated", JSON.stringify({ ...changes, ...(dependsOn !== undefined ? { dependsOn } : {}) }), ws.name, taskId);
       publish();
       kickReconciler();
@@ -3246,10 +3314,13 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         .object({
           reconcileSeconds: z.number().int().min(10).max(3600).optional(),
           autoReactCi: z.boolean().optional(),
+          ignoredCiChecks: z.string().max(1000).optional(),
           autoReactConflicts: z.boolean().optional(),
           autoReactReviews: z.boolean().optional(),
           notifyPrComments: z.boolean().optional(),
           ignoredCommentAuthors: z.string().max(500).optional(),
+          ignoreSlashCommandComments: z.boolean().optional(),
+          ignorePrAuthorComments: z.boolean().optional(),
           maxReactionRetries: z.number().int().min(0).max(10).optional(),
           verifyByDefault: z.boolean().optional(),
           maxVerifyRetries: z.number().int().min(0).max(10).optional(),
@@ -3280,7 +3351,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             `PR comment wake-ups (this thread): users=${prComments.users}, bots=${prComments.bots}${config.notifyPrComments ? "" : " (disabled globally via notifyPrComments=false)"}`,
             `Workstream worker defaults: ${JSON.stringify(store.workerExecution(ws))}`,
             `Links: ${store.links(ws).join(", ") || "none"}`,
-            `Orchestrator config: reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), notifyPrComments=${config.notifyPrComments}, workerRotateTokens=${config.workerRotateTokens}`,
+            `Orchestrator config: reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}${config.ignoredCiChecks ? ` (ignoredCiChecks=${config.ignoredCiChecks})` : ""}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), notifyPrComments=${config.notifyPrComments} (ignoreSlashCommandComments=${config.ignoreSlashCommandComments}, ignorePrAuthorComments=${config.ignorePrAuthorComments}), workerRotateTokens=${config.workerRotateTokens}`,
           ];
           return lines.join("\n");
         }
@@ -3719,10 +3790,19 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       markActivity();
       publish();
       kickReconciler();
-      if (calledByWorker && task !== null) {
-        return `Watch ${watch.id} registered (${kind} ${normalizedTarget}). Task ${task.id} moved to waiting. End your turn now; the orchestrator will wake you when it triggers.`;
+      let localityNote = "";
+      if (kind === "command" && task !== null) {
+        const envId = await environmentIdFor(task);
+        const env = envId !== null ? await bb.sdk.environments.get({ environmentId: envId }).catch(() => null) : null;
+        if (env !== null && env.path !== null && !(await isExistingLocalDir(env.path))) {
+          localityNote =
+            " Note: command watches execute on the BB server host, and this task's environment path is not local here (remote machine or retired worktree), so the command will run from a local fallback directory instead.";
+        }
       }
-      return `Watch ${watch.id} registered (${kind} ${normalizedTarget}, wakes ${owner}${task !== null ? `, task ${task.id}` : ", workstream-level"}).`;
+      if (calledByWorker && task !== null) {
+        return `Watch ${watch.id} registered (${kind} ${normalizedTarget}). Task ${task.id} moved to waiting. End your turn now; the orchestrator will wake you when it triggers.${localityNote}`;
+      }
+      return `Watch ${watch.id} registered (${kind} ${normalizedTarget}, wakes ${owner}${task !== null ? `, task ${task.id}` : ", workstream-level"}).${localityNote}`;
     },
   });
 

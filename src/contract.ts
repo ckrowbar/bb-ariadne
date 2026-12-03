@@ -79,6 +79,7 @@ const prSchema = z.object({
   headBranch: z.string().nullable().optional(),
   baseBranch: z.string().nullable().optional(),
   updatedAt: z.string().nullable().optional(),
+  author: z.string().nullable().optional(),
   reviewState: z.string().nullable().optional(),
   latestChangesRequestedId: z.string().nullable().optional(),
   mergeableState: z.string().nullable().optional(),

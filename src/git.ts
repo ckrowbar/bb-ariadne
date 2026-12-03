@@ -6,7 +6,8 @@
 // agent. A token over HTTPS works unattended and also powers zero-token
 // external PR watches without LLM bash loops.
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -149,6 +150,7 @@ export interface GitHubPrPayload {
   mergeable_state?: string | null;
   head?: { sha?: string; ref?: string };
   base?: { ref?: string };
+  user?: GitHubCommentUser | null;
 }
 
 export interface GitHubCheckRunPayload {
@@ -224,6 +226,7 @@ export interface PrCommentEtagEntry {
 
 export interface PrCommentCursor {
   prKey: string;
+  prAuthor?: string | null;
   prUpdatedAt: string | null;
   lastPolledAt: number;
   lastIssueCommentId: number;
@@ -268,14 +271,62 @@ function isNewerCommitStatus(candidate: GitHubCommitStatusPayload, prev: GitHubC
   return (candidate.id ?? 0) >= (prev.id ?? 0);
 }
 
+export interface IgnoredCiCheckRule {
+  raw: string;
+  draftOnly: boolean;
+  regex: RegExp;
+}
+
+/**
+ * Parses comma- or newline-separated CI check ignore rules (exact names or `*` globs,
+ * case-insensitive). Prefixing a rule with `draft:` applies it only while a PR is draft.
+ */
+export function parseIgnoredCiChecks(raw: string): IgnoredCiCheckRule[] {
+  const rules: IgnoredCiCheckRule[] = [];
+  for (const part of raw.split(/[,\n\r]+/)) {
+    let pattern = part.trim();
+    if (pattern === "") continue;
+    let draftOnly = false;
+    if (/^draft:/i.test(pattern)) {
+      draftOnly = true;
+      pattern = pattern.slice("draft:".length).trim();
+    }
+    if (pattern === "") continue;
+    const escaped = pattern.replace(/\*+/g, "*").replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
+    rules.push({
+      raw: part.trim(),
+      draftOnly,
+      regex: new RegExp(`^${escaped}$`, "i"),
+    });
+  }
+  return rules;
+}
+
+export function isIgnoredCiCheck(
+  name: string | null | undefined,
+  isDraft: boolean,
+  rules: IgnoredCiCheckRule[] | undefined,
+): boolean {
+  if (!name || !rules || rules.length === 0) return false;
+  const trimmed = name.trim();
+  if (trimmed === "") return false;
+  for (const rule of rules) {
+    if (rule.draftOnly && !isDraft) continue;
+    if (rule.regex.test(trimmed)) return true;
+  }
+  return false;
+}
+
 export function summarizeGitHubPr(
   prJson: GitHubPrPayload,
   checkRuns: GitHubCheckRunPayload[] | null,
   commitStatuses: GitHubCommitStatusPayload[] | null,
   reviews: GitHubReviewPayload[] | null,
-  options?: { checksIncomplete?: boolean },
+  options?: { checksIncomplete?: boolean; ignoredCiChecks?: IgnoredCiCheckRule[] },
 ): ExternalPrState {
   const state: ExternalPrState["state"] = prJson.merged ? "merged" : prJson.state === "closed" ? "closed" : "open";
+  const isDraft = Boolean(prJson.draft);
+  const ignoredCiChecks = options?.ignoredCiChecks;
   let passedCount = 0;
   let failedCount = 0;
   let pendingCount = 0;
@@ -294,6 +345,7 @@ export function summarizeGitHubPr(
       }
     }
     for (const r of latestByName.values()) {
+      if (isIgnoredCiCheck(r.name, isDraft, ignoredCiChecks)) continue;
       if (r.status !== "completed") {
         pendingCount++;
         if (r.name) pendingNames.add(r.name);
@@ -317,6 +369,7 @@ export function summarizeGitHubPr(
       }
     }
     for (const s of latestByContext.values()) {
+      if (isIgnoredCiCheck(s.context, isDraft, ignoredCiChecks)) continue;
       const st = (s.state ?? "").toLowerCase();
       if (st === "success") {
         passedCount++;
@@ -388,7 +441,7 @@ export function summarizeGitHubPr(
     title: prJson.title,
     url: prJson.html_url,
     state,
-    draft: Boolean(prJson.draft),
+    draft: isDraft,
     checksState,
     failedCount,
     pendingCount,
@@ -399,6 +452,7 @@ export function summarizeGitHubPr(
     headBranch: typeof prJson.head?.ref === "string" && prJson.head.ref !== "" ? prJson.head.ref : null,
     baseBranch: typeof prJson.base?.ref === "string" && prJson.base.ref !== "" ? prJson.base.ref : null,
     updatedAt: prJson.updated_at ?? null,
+    author: typeof prJson.user?.login === "string" && prJson.user.login.trim() !== "" ? prJson.user.login.trim() : null,
     reviewState,
     latestChangesRequestedId,
     mergeableState,
@@ -463,6 +517,7 @@ export async function fetchGitHubPr(
   ref: GitHubPrRef,
   tokenCommand = "",
   fetchImpl: typeof fetch = fetch,
+  options?: { ignoredCiChecks?: IgnoredCiCheckRule[] },
 ): Promise<ExternalPrState> {
   const token = await githubToken(ref.owner, tokenCommand);
   const headers = {
@@ -522,7 +577,47 @@ export async function fetchGitHubPr(
     reviews = reviewsResult.items;
   }
 
-  return summarizeGitHubPr(prJson, checkRuns, commitStatuses, reviews, { checksIncomplete });
+  return summarizeGitHubPr(prJson, checkRuns, commitStatuses, reviews, {
+    checksIncomplete,
+    ignoredCiChecks: options?.ignoredCiChecks,
+  });
+}
+
+const SLASH_CMD_LINE_RE = /^\/([a-z][a-z0-9_-]*)(?:\s+(.*))?$/i;
+const SLASH_ARG_FLAG_OR_HANDLE_RE = /^(?:--?[a-z0-9][a-z0-9_=-]*|@[a-z0-9_.-]+|#[0-9]+)$/i;
+const SLASH_ARG_VALUE_RE = /^[a-z0-9][a-z0-9_./:-]*$/i;
+
+/**
+ * Returns true when an issue comment consists solely of bot slash commands
+ * (e.g. `/merge`, `/merge -c`, `/review`, `/retest`, `/cc @alice`) rather than human prose.
+ */
+export function isSlashCommandComment(body: string): boolean {
+  const trimmed = body.trim();
+  if (trimmed === "" || trimmed.length > 120) return false;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0 || lines.length > 3) return false;
+  for (const line of lines) {
+    const match = SLASH_CMD_LINE_RE.exec(line);
+    if (match === null) return false;
+    const rest = (match[2] ?? "").trim();
+    if (rest === "") continue;
+    const args = rest.split(/\s+/);
+    if (args.length > 4) return false;
+    let valueCount = 0;
+    for (const arg of args) {
+      if (SLASH_ARG_FLAG_OR_HANDLE_RE.test(arg)) continue;
+      if (SLASH_ARG_VALUE_RE.test(arg)) {
+        valueCount++;
+        if (valueCount > 2) return false;
+        continue;
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 export function parseIgnoredAuthors(raw: string): Set<string> {
@@ -564,21 +659,29 @@ export function shouldPollPrComments(
 export function collectNewPrComments(input: {
   prKey: string;
   prUpdatedAt: string | null;
+  prAuthor?: string | null;
   now: number;
   cursor: PrCommentCursor | null;
   issueComments: PrCommentSurfaceFetch<GitHubIssueCommentPayload>;
   reviewComments: PrCommentSurfaceFetch<GitHubReviewCommentPayload>;
   reviews: PrCommentSurfaceFetch<GitHubReviewPayload>;
   ignoredAuthors?: Set<string>;
+  ignorePrAuthorComments?: boolean;
+  ignoreSlashCommandComments?: boolean;
   allowUserComments?: boolean;
   allowBotComments?: boolean;
 }): PrCommentPollResult | null {
   const ignored = input.ignoredAuthors ?? new Set<string>();
+  const resolvedPrAuthor = (input.prAuthor ?? input.cursor?.prAuthor ?? null)?.trim() || null;
+  const prAuthorLower = resolvedPrAuthor?.toLowerCase() ?? null;
+  const ignorePrAuthor = Boolean(input.ignorePrAuthorComments);
+  const ignoreSlashCommands = input.ignoreSlashCommandComments !== false;
   const allowUserComments = input.allowUserComments ?? true;
   const allowBotComments = input.allowBotComments ?? false;
   const isFilteredAuthor = (user: GitHubCommentUser | null | undefined): boolean => {
     const login = (user?.login ?? "").trim().toLowerCase();
     if (login !== "" && ignored.has(login)) return true;
+    if (ignorePrAuthor && prAuthorLower !== null && login !== "" && login === prAuthorLower) return true;
     const bot = isBotAuthor(user);
     return bot ? !allowBotComments : !allowUserComments;
   };
@@ -612,6 +715,7 @@ export function collectNewPrComments(input: {
       seeded: true,
       cursor: {
         prKey: input.prKey,
+        ...(resolvedPrAuthor ? { prAuthor: resolvedPrAuthor } : {}),
         prUpdatedAt: input.prUpdatedAt,
         lastPolledAt: input.now,
         lastIssueCommentId,
@@ -652,6 +756,7 @@ export function collectNewPrComments(input: {
       if (c.id <= prev.lastIssueCommentId) continue;
       const body = (c.body ?? "").trim();
       if (body === "" || isFilteredAuthor(c.user)) continue;
+      if (ignoreSlashCommands && isSlashCommandComment(body)) continue;
       newComments.push({
         kind: "issue_comment",
         id: c.id,
@@ -731,6 +836,7 @@ export function collectNewPrComments(input: {
     seeded: false,
     cursor: {
       prKey: input.prKey,
+      ...(resolvedPrAuthor ? { prAuthor: resolvedPrAuthor } : {}),
       prUpdatedAt: partialFailure ? prev.prUpdatedAt : input.prUpdatedAt,
       lastPolledAt: partialFailure ? prev.lastPolledAt : input.now,
       lastIssueCommentId,
@@ -835,8 +941,11 @@ export async function fetchGitHubPrComments(
   cursor: PrCommentCursor | null,
   options: {
     prUpdatedAt: string | null;
+    prAuthor?: string | null;
     tokenCommand?: string;
     ignoredAuthors?: Set<string>;
+    ignorePrAuthorComments?: boolean;
+    ignoreSlashCommandComments?: boolean;
     allowUserComments?: boolean;
     allowBotComments?: boolean;
     now?: number;
@@ -853,6 +962,22 @@ export async function fetchGitHubPrComments(
     Authorization: `Bearer ${token}`,
     "User-Agent": "bb-plugin-ariadne",
   };
+
+  let resolvedPrAuthor = (options.prAuthor ?? (isSeeding ? null : cursor.prAuthor) ?? null)?.trim() || null;
+  if (options.ignorePrAuthorComments && resolvedPrAuthor === null) {
+    try {
+      const prRes = await fetchImpl(
+        `${GITHUB_API_ORIGIN}/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/pulls/${ref.number}`,
+        { headers: baseHeaders, signal: AbortSignal.timeout(20_000) },
+      );
+      if (!prRes.ok) return null;
+      const prJson = (await prRes.json()) as GitHubPrPayload;
+      resolvedPrAuthor = prJson.user?.login?.trim() || null;
+      if (resolvedPrAuthor === null) return null;
+    } catch {
+      return null;
+    }
+  }
 
   const reviewCommentsUrl = `https://api.github.com/repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/comments?sort=created&direction=desc&per_page=100`;
   const issueCommentsUrl =
@@ -961,26 +1086,65 @@ export async function fetchGitHubPrComments(
   return collectNewPrComments({
     prKey,
     prUpdatedAt: options.prUpdatedAt,
+    prAuthor: resolvedPrAuthor,
     now,
     cursor,
     issueComments,
     reviewComments,
     reviews,
     ignoredAuthors: options.ignoredAuthors,
+    ignorePrAuthorComments: options.ignorePrAuthorComments,
+    ignoreSlashCommandComments: options.ignoreSlashCommandComments,
     allowUserComments: options.allowUserComments,
     allowBotComments: options.allowBotComments,
   });
 }
 
-/** Runs a bounded shell condition check for a `command` watch (exit 0 = ready). */
+export async function isExistingLocalDir(dir: string | null | undefined): Promise<boolean> {
+  if (!dir || dir.trim() === "") return false;
+  try {
+    return (await stat(dir)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function resolveCommandShell(): Promise<string> {
+  for (const candidate of ["/bin/sh", "/usr/bin/sh", "/bin/bash", process.env.SHELL]) {
+    if (!candidate || candidate.trim() === "") continue;
+    try {
+      await access(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return "sh";
+}
+
+/**
+ * Runs a bounded shell condition check for a `command` watch (exit 0 = ready).
+ * Validates `cwd` locally and falls back cleanly when a task environment path
+ * belongs to a remote machine or destroyed worktree (avoiding Node's misleading
+ * `spawn /bin/sh ENOENT` on missing cwd).
+ */
 export async function runCheckCommand(
-  cwd: string,
+  cwd: string | null | undefined,
   command: string,
   timeoutMs = 30_000,
+  fallbackCwds: (string | null | undefined)[] = [],
 ): Promise<{ ok: boolean; output: string }> {
+  let effectiveCwd = tmpdir();
+  for (const candidate of [cwd, ...fallbackCwds, process.cwd(), tmpdir()]) {
+    if (await isExistingLocalDir(candidate)) {
+      effectiveCwd = candidate!;
+      break;
+    }
+  }
+  const shell = await resolveCommandShell();
   try {
-    const { stdout, stderr } = await run("/bin/sh", ["-c", command], {
-      cwd,
+    const { stdout, stderr } = await run(shell, ["-c", command], {
+      cwd: effectiveCwd,
       timeout: timeoutMs,
       maxBuffer: 256 * 1024,
     });
