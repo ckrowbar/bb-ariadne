@@ -147,7 +147,8 @@ export interface GitHubPrPayload {
   updated_at?: string | null;
   mergeable?: boolean | null;
   mergeable_state?: string | null;
-  head?: { sha?: string };
+  head?: { sha?: string; ref?: string };
+  base?: { ref?: string };
 }
 
 export interface GitHubCheckRunPayload {
@@ -338,20 +339,40 @@ export function summarizeGitHubPr(
   else checksState = "passing";
 
   let reviewState: string | null = null;
+  let latestChangesRequestedId: string | null = null;
   if (reviews !== null) {
     const latestByUser = new Map<string, string>();
+    let maxChangesRequestedId = -1;
+    let latestChangesRequestedAt: string | null = null;
     for (const rev of reviews) {
       const login = rev.user?.login;
       const st = rev.state?.toUpperCase();
+      if (st === "CHANGES_REQUESTED") {
+        if (typeof rev.id === "number" && Number.isFinite(rev.id) && rev.id > maxChangesRequestedId) {
+          maxChangesRequestedId = rev.id;
+        }
+        if (
+          typeof rev.submitted_at === "string" &&
+          rev.submitted_at !== "" &&
+          (latestChangesRequestedAt === null || rev.submitted_at > latestChangesRequestedAt)
+        ) {
+          latestChangesRequestedAt = rev.submitted_at;
+        }
+      }
       if (!login || !st) continue;
       if (st === "APPROVED" || st === "CHANGES_REQUESTED" || st === "DISMISSED") {
         latestByUser.set(login, st);
       }
     }
     const decisive = [...latestByUser.values()];
-    if (decisive.includes("CHANGES_REQUESTED")) reviewState = "changes_requested";
-    else if (decisive.includes("APPROVED")) reviewState = "approved";
-    else reviewState = "none";
+    if (decisive.includes("CHANGES_REQUESTED")) {
+      reviewState = "changes_requested";
+      latestChangesRequestedId = maxChangesRequestedId >= 0 ? String(maxChangesRequestedId) : latestChangesRequestedAt;
+    } else if (decisive.includes("APPROVED")) {
+      reviewState = "approved";
+    } else {
+      reviewState = "none";
+    }
   }
 
   let mergeableState: string | null = null;
@@ -373,8 +394,12 @@ export function summarizeGitHubPr(
     passedCount,
     pendingNames: [...pendingNames],
     failedNames: [...failedNames],
+    headSha: typeof prJson.head?.sha === "string" && prJson.head.sha !== "" ? prJson.head.sha : null,
+    headBranch: typeof prJson.head?.ref === "string" && prJson.head.ref !== "" ? prJson.head.ref : null,
+    baseBranch: typeof prJson.base?.ref === "string" && prJson.base.ref !== "" ? prJson.base.ref : null,
     updatedAt: prJson.updated_at ?? null,
     reviewState,
+    latestChangesRequestedId,
     mergeableState,
   };
 }
@@ -464,7 +489,7 @@ export async function fetchGitHubPr(
 
   if (isOpen && typeof sha === "string" && sha !== "") {
     const encodedSha = encodeURIComponent(sha);
-    const [checksResult, statusResult, reviewsRes] = await Promise.all([
+    const [checksResult, statusResult, reviewsResult] = await Promise.all([
       fetchPaginatedGitHubChecks<GitHubCheckRunPayload>(
         `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/commits/${encodedSha}/check-runs?per_page=100&filter=latest`,
         headers,
@@ -483,18 +508,17 @@ export async function fetchGitHubPr(
           return Array.isArray(statuses) ? (statuses as GitHubCommitStatusPayload[]) : null;
         },
       ),
-      fetchImpl(`${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls/${ref.number}/reviews?per_page=100`, {
+      fetchPaginatedGitHubChecks<GitHubReviewPayload>(
+        `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls/${ref.number}/reviews?per_page=100`,
         headers,
-        signal: AbortSignal.timeout(20_000),
-      }).catch(() => null),
+        fetchImpl,
+        (json) => (Array.isArray(json) ? (json as GitHubReviewPayload[]) : null),
+      ),
     ]);
     checkRuns = checksResult.items;
     commitStatuses = statusResult.items;
     checksIncomplete = checksResult.incomplete || statusResult.incomplete;
-    if (reviewsRes?.ok) {
-      const reviewsJson = (await reviewsRes.json()) as GitHubReviewPayload[];
-      reviews = Array.isArray(reviewsJson) ? reviewsJson : [];
-    }
+    reviews = reviewsResult.items;
   }
 
   return summarizeGitHubPr(prJson, checkRuns, commitStatuses, reviews, { checksIncomplete });

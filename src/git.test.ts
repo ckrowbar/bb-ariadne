@@ -82,11 +82,32 @@ test("summarizeGitHubPr deduplicates re-run check-runs, merges commit statuses, 
     },
     null,
     null,
-    [{ state: "CHANGES_REQUESTED", user: { login: "bob" } }],
+    [
+      { id: 101, state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T10:00:00Z", user: { login: "bob" } },
+      { id: 105, state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T10:05:00Z", user: { login: "carol" } },
+      { id: 106, state: "COMMENTED", submitted_at: "2026-12-01T10:06:00Z", user: { login: "carol" } },
+      { id: 110, state: "APPROVED", submitted_at: "2026-12-01T10:10:00Z", user: { login: "carol" } },
+    ],
   );
   assert.equal(conflicted.checksState, "unknown");
   assert.equal(conflicted.mergeableState, "conflicts");
   assert.equal(conflicted.reviewState, "changes_requested");
+  // Stays monotonic at max CHANGES_REQUESTED review id (105) even after carol approves while bob stays blocking.
+  assert.equal(conflicted.latestChangesRequestedId, "105");
+  assert.equal(state.latestChangesRequestedId, null);
+
+  const timestampFallback = summarizeGitHubPr(
+    {
+      number: 44,
+      html_url: "https://github.com/acme/docs/pull/44",
+      state: "open",
+    },
+    null,
+    null,
+    [{ state: "CHANGES_REQUESTED", submitted_at: "2026-12-01T11:00:00Z", user: { login: "dave" } }],
+  );
+  assert.equal(timestampFallback.reviewState, "changes_requested");
+  assert.equal(timestampFallback.latestChangesRequestedId, "2026-12-01T11:00:00Z");
 });
 
 test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short-circuits merged PRs", async () => {
@@ -105,7 +126,8 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
           draft: true,
           updated_at: "2026-11-30T21:00:00Z",
           mergeable: true,
-          head: { sha: "abc123" },
+          head: { sha: "abc123", ref: "feat/child" },
+          base: { ref: "feat/parent" },
         }),
         { status: 200 },
       );
@@ -139,6 +161,9 @@ test("fetchGitHubPr fetches checks, statuses, and reviews for open PRs and short
   }) as typeof fetch;
 
   const openPr = await fetchGitHubPr({ owner: "acme", repo: "app", number: 10 }, "echo fake-token", fakeFetch);
+  assert.equal(openPr.headSha, "abc123");
+  assert.equal(openPr.headBranch, "feat/child");
+  assert.equal(openPr.baseBranch, "feat/parent");
   assert.equal(openPr.checksState, "failing");
   assert.equal(openPr.passedCount, 1);
   assert.equal(openPr.failedCount, 1);
