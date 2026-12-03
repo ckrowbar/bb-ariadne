@@ -140,7 +140,8 @@ connection to 127.0.0.1?" after a plain `git` command.
 
 ```sql
 workstreams(name PRIMARY KEY, ariadne_thread_id, project_id, links_json,
-            ariadne_execution_json, worker_execution_json, archived_at, created_at)
+            ariadne_execution_json, worker_execution_json, pr_comments_users,
+            pr_comments_bots, archived_at, created_at)
 notes(workstream, topic, body, revision, updated_at, PRIMARY KEY (workstream, topic))
 note_revisions(workstream, topic, revision, body, written_by_thread_id, written_at)
 tasks(id PRIMARY KEY, workstream, title, links_json, worker_thread_id,
@@ -244,12 +245,17 @@ waiting:
   (`autoReactCi`), merge conflicts (`autoReactConflicts`), and optionally
   `changes_requested` (`autoReactReviews`) up to `maxReactionRetries` per PR
   event, then escalates to Ariadne. When `notifyPrComments` is enabled (default
-  on), polls GitHub inline review comments, conversation comments, and review
-  bodies for open task PRs (gated by `pr.updatedAt` and ETag/304 fallback,
-  filtering out bots and `ignoredCommentAuthors` while allowing PR author
-  comments) and wakes Ariadne to triage new comments without auto-posting
-  external replies. Merged PRs move tasks to `done` and re-trigger queue
-  dispatch
+  on), each workstream controls its own **Users** (default on) and **Bots**
+  (default off) PR comment toggles (in the Ariadne board panel, workstream
+  header, New workstream dialog, `ariadne_session`, and `bb ariadne
+  pr-comments`). While either toggle is on, the reconciler polls GitHub inline
+  review comments, conversation comments, and review bodies for open task PRs
+  (gated by `pr.updatedAt` and ETag/304 fallback, honoring
+  `ignoredCommentAuthors` for both users and bots) and wakes Ariadne to triage
+  new comments without auto-posting external replies. Turning both toggles off
+  pauses comment polling and clears cursors so re-enabling re-seeds silently
+  without replaying muted comments. Merged PRs move tasks to `done` and
+  re-trigger queue dispatch
 - **Context hygiene:** auto-compacts idle Ariadne manager threads above
   `managerCompactTokens`, and rotates heavy workers at phase boundaries above
   `workerRotateTokens`
@@ -295,7 +301,8 @@ threads through BB navigation.
 | Start a workstream | **Ariadne** sidebar page → **New workstream** (name, project, optional Ariadne and worker model overrides, optional links). Creates a pinned Ariadne thread with those settings and opens it; workers spawned in the workstream inherit its worker selection |
 | Talk to Ariadne, hand it a ticket | The pinned Ariadne thread. Plain chat |
 | See what is going on | **Ariadne** page → workstream → **Board** tab: one row per task with status, PR and CI badges. Click a row to open the worker thread, or the badge to open the PR |
-| Same, without leaving the chat | **Board** thread panel on the Ariadne thread, same rows beside the conversation |
+| Same, without leaving the chat | **Board** thread panel on the Ariadne thread, same rows and per-thread PR comment **Users** / **Bots** toggles beside the conversation |
+| Toggle PR comment wake-ups | **PR comments: Users / Bots** checkboxes in the workstream page header, the **Board** thread panel, or **New workstream** (also via `ariadne_session` in chat or `bb ariadne pr-comments`) |
 | Answer an escalation | Ariadne asks in chat with numbered options; reply in the Ariadne thread. It does not use the native question UI, because a pending question blocks every other message to Ariadne |
 | Unstick a worker waiting on approval | Ariadne's alert links the worker thread. BB's native approve or deny controls are there |
 | Check what Ariadne knows | **Notes** tab: read-only topics with revision history |

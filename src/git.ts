@@ -208,6 +208,7 @@ export interface PrCommentItem {
   kind: "issue_comment" | "review_comment" | "review_reply" | "review";
   id: number;
   author: string;
+  isBot?: boolean;
   body: string;
   url: string;
   createdAt: string | null;
@@ -569,12 +570,17 @@ export function collectNewPrComments(input: {
   reviewComments: PrCommentSurfaceFetch<GitHubReviewCommentPayload>;
   reviews: PrCommentSurfaceFetch<GitHubReviewPayload>;
   ignoredAuthors?: Set<string>;
+  allowUserComments?: boolean;
+  allowBotComments?: boolean;
 }): PrCommentPollResult | null {
   const ignored = input.ignoredAuthors ?? new Set<string>();
+  const allowUserComments = input.allowUserComments ?? true;
+  const allowBotComments = input.allowBotComments ?? false;
   const isFilteredAuthor = (user: GitHubCommentUser | null | undefined): boolean => {
-    if (isBotAuthor(user)) return true;
     const login = (user?.login ?? "").trim().toLowerCase();
-    return login !== "" && ignored.has(login);
+    if (login !== "" && ignored.has(login)) return true;
+    const bot = isBotAuthor(user);
+    return bot ? !allowBotComments : !allowUserComments;
   };
 
   if (input.cursor === null || input.cursor.prKey !== input.prKey) {
@@ -650,6 +656,7 @@ export function collectNewPrComments(input: {
         kind: "issue_comment",
         id: c.id,
         author: c.user?.login || "unknown",
+        isBot: isBotAuthor(c.user),
         body,
         url: c.html_url || "",
         createdAt: c.created_at ?? null,
@@ -674,6 +681,7 @@ export function collectNewPrComments(input: {
         kind: c.in_reply_to_id ? "review_reply" : "review_comment",
         id: c.id,
         author: c.user?.login || "unknown",
+        isBot: isBotAuthor(c.user),
         body,
         url: c.html_url || "",
         createdAt: c.created_at ?? null,
@@ -701,6 +709,7 @@ export function collectNewPrComments(input: {
         kind: "review",
         id: r.id,
         author: r.user?.login || "unknown",
+        isBot: isBotAuthor(r.user),
         body,
         url: r.html_url || "",
         createdAt: r.submitted_at ?? null,
@@ -765,10 +774,11 @@ export function formatPrCommentsDigest(input: {
               : "review"
             : "PR comment";
     const where = c.path ? (c.line != null ? ` on ${c.path}:${c.line}` : ` on ${c.path}`) : "";
+    const botTag = c.isBot && !c.author.toLowerCase().endsWith("[bot]") ? " (bot)" : "";
     const link = c.url ? ` (${c.url})` : "";
     const compact = c.body.replace(/\s+/g, " ").trim();
     const excerpt = compact.length > 240 ? `${compact.slice(0, 237)}...` : compact;
-    lines.push(`  [${label}] @${c.author}${where}${link}: ${JSON.stringify(excerpt)}`);
+    lines.push(`  [${label}] @${c.author}${botTag}${where}${link}: ${JSON.stringify(excerpt)}`);
   }
   if (extra > 0) {
     lines.push(`  (+${extra} more comment${extra === 1 ? "" : "s"} on PR #${input.prNumber})`);
@@ -827,6 +837,8 @@ export async function fetchGitHubPrComments(
     prUpdatedAt: string | null;
     tokenCommand?: string;
     ignoredAuthors?: Set<string>;
+    allowUserComments?: boolean;
+    allowBotComments?: boolean;
     now?: number;
     fetchImpl?: typeof fetch;
   },
@@ -955,6 +967,8 @@ export async function fetchGitHubPrComments(
     reviewComments,
     reviews,
     ignoredAuthors: options.ignoredAuthors,
+    allowUserComments: options.allowUserComments,
+    allowBotComments: options.allowBotComments,
   });
 }
 

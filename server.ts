@@ -22,6 +22,7 @@ import {
   type BoardTask,
   type DependsMode,
   type ExecutionConfig,
+  type PrCommentPrefs,
   type PrSummary,
   type ReasoningLevel,
   type RunPhase,
@@ -248,14 +249,14 @@ export default async function plugin(bb: BbPluginApi) {
       type: "boolean",
       label: "Wake Ariadne on new PR comments",
       description:
-        "Notify Ariadne when new non-bot review comments, conversation comments, or review summaries arrive on open task PRs.",
+        "Global switch for PR comment wake-ups across workstreams. Each Ariadne thread also has its own Users and Bots toggles (default: users on, bots off).",
       default: true,
     },
     ignoredCommentAuthors: {
       type: "string",
       label: "Ignored PR comment authors",
       description:
-        "Comma-separated GitHub logins (in addition to Bot accounts) whose PR comments will not wake Ariadne.",
+        "Comma-separated GitHub logins (users or bots) whose PR comments will never wake Ariadne, even when enabled for a workstream.",
       default: "",
     },
     maxReactionRetries: {
@@ -316,9 +317,12 @@ export default async function plugin(bb: BbPluginApi) {
       .catch((error: unknown) => bb.log.warn(`plugin project ${config.pluginProjectId}: ${String(error)}`));
   }
   refreshPluginCheckout();
+  const publish = () => bb.realtime.publish(CHANGED_CHANNEL, { at: Date.now() });
+
   settings.onChange((next, prev) => {
     config = next;
     if (next.pluginProjectId !== prev.pluginProjectId) refreshPluginCheckout();
+    if (next.notifyPrComments !== prev.notifyPrComments) publish();
     kickReconciler();
   });
 
@@ -326,7 +330,6 @@ export default async function plugin(bb: BbPluginApi) {
   const markActivity = () => {
     lastActivityAt = Date.now();
   };
-  const publish = () => bb.realtime.publish(CHANGED_CHANNEL, { at: Date.now() });
   const workerTurns = new WorkerTurns(store.turnState);
 
   type PendingSessionAction = {
@@ -474,7 +477,11 @@ export default async function plugin(bb: BbPluginApi) {
     name: string,
     projectId: string,
     links: string[],
-    execution?: { ariadne?: Partial<ExecutionConfig>; worker?: Partial<ExecutionConfig> },
+    execution?: {
+      ariadne?: Partial<ExecutionConfig>;
+      worker?: Partial<ExecutionConfig>;
+      prComments?: Partial<PrCommentPrefs>;
+    },
   ): Promise<string> {
     if (store.workstream(name) !== undefined) throw new Error(`Workstream "${name}" already exists.`);
     const [source, defaults] = await Promise.all([projectSource(projectId), getAgentDefaults()]);
@@ -502,10 +509,31 @@ export default async function plugin(bb: BbPluginApi) {
     store.insertWorkstream(name, thread.id, projectId, links, {
       ariadne: ariadneOverride,
       worker: workerOverride,
+      prComments: execution?.prComments,
     });
     store.event("workstream-created", thread.id, name);
     publish();
     return thread.id;
+  }
+
+  function updateWorkstreamPrComments(ws: WorkstreamRow, patch: Partial<PrCommentPrefs>): PrCommentPrefs {
+    const prev = store.prCommentPrefs(ws);
+    const next: PrCommentPrefs = {
+      users: patch.users ?? prev.users,
+      bots: patch.bots ?? prev.bots,
+    };
+    if (next.users === prev.users && next.bots === prev.bots) return prev;
+    const wasAnyEnabled = prev.users || prev.bots;
+    const isAnyEnabled = next.users || next.bots;
+    store.updateWorkstream(ws.name, { prComments: next });
+    // Clear stale cursors when pausing or resuming from fully muted so unmuting re-seeds silently.
+    if (!isAnyEnabled || !wasAnyEnabled) {
+      store.clearPrCommentCursorsForWorkstream(ws.name);
+    }
+    store.event("workstream-pr-comments-updated", `users=${next.users}, bots=${next.bots}`, ws.name);
+    publish();
+    if (isAnyEnabled && !wasAnyEnabled) kickReconciler();
+    return next;
   }
 
   async function adoptWorkerThread(
@@ -2572,7 +2600,14 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           }
         }
 
-        if (config.notifyPrComments && pr.state !== "merged" && pr.state !== "closed") {
+        const taskWs = store.workstream(task.workstream);
+        const prComments = taskWs !== undefined ? store.prCommentPrefs(taskWs) : { users: true, bots: false };
+        if (
+          config.notifyPrComments &&
+          (prComments.users || prComments.bots) &&
+          pr.state !== "merged" &&
+          pr.state !== "closed"
+        ) {
           const ref = parsePrTarget(pr.url);
           if (ref !== null) {
             const prKey = `${ref.owner}/${ref.repo}#${ref.number}`;
@@ -2586,6 +2621,8 @@ Verify each finding against the original task contract, fix real bugs, re-run te
                   prUpdatedAt: pr.updatedAt ?? null,
                   tokenCommand: config.githubTokenCommand,
                   ignoredAuthors,
+                  allowUserComments: prComments.users,
+                  allowBotComments: prComments.bots,
                   now,
                 });
                 if (result !== null) {
@@ -2884,6 +2921,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       archived: row.archived_at !== null,
       ariadneExecution: store.ariadneExecution(row),
       workerExecution: store.workerExecution(row),
+      prComments: store.prCommentPrefs(row),
       counts: store.counts(row.name),
     };
   }
@@ -3180,7 +3218,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
   bb.agents.registerTool({
     name: "ariadne_session",
     description:
-      "Control this Ariadne manager session and workstream from chat: inspect status/context, list available models, change your own model/reasoning/title/pin, compact or clear your context, update workstream worker defaults/links, tune orchestrator settings live, or detach back to a normal thread.",
+      "Control this Ariadne manager session and workstream from chat: inspect status/context, list available models, change your own model/reasoning/title/pin, toggle this thread's user/bot PR comment wake-ups, compact or clear your context, update workstream worker defaults/links, tune orchestrator settings live, or detach back to a normal thread.",
     presentation: { label: { pending: "Updating Ariadne session", completed: "Updated Ariadne session" } },
     parameters: z.object({
       action: z.enum(["status", "models", "update", "compact", "clear-context", "set-defaults", "set-config", "detach"]),
@@ -3189,6 +3227,14 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       reasoningLevel: z.enum(REASONING_LEVELS).optional().describe("For update: new reasoning level for this Ariadne thread"),
       title: z.string().max(120).optional().describe("For update: new display title for this Ariadne thread and workstream"),
       pinned: z.boolean().optional().describe("For update: pin or unpin this Ariadne thread"),
+      prCommentsUsers: z
+        .boolean()
+        .optional()
+        .describe("For update/set-defaults: wake this Ariadne thread on new user PR comments (default true)"),
+      prCommentsBots: z
+        .boolean()
+        .optional()
+        .describe("For update/set-defaults: wake this Ariadne thread on new bot PR comments (default false)"),
       workerProviderId: z.string().nullable().optional().describe("For set-defaults: default provider for new workers"),
       workerModel: z.string().nullable().optional().describe("For set-defaults: default model for new workers"),
       workerReasoningLevel: z.enum(REASONING_LEVELS).nullable().optional().describe("For set-defaults: default reasoning level for new workers"),
@@ -3226,10 +3272,12 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             readContextTokens(threadId),
           ]);
           const displayTitle = store.workstreamTitle(ws);
+          const prComments = store.prCommentPrefs(ws);
           const lines = [
             `Workstream: ${displayTitle}${displayTitle !== ws.name ? ` (id: ${ws.name})` : ""} (thread @thread:${threadId})`,
             `Session: provider=${thread?.providerId ?? "?"} model=${execOpts?.model ?? "?"} reasoning=${execOpts?.reasoningLevel ?? "?"} tier=${execOpts?.serviceTier ?? "default"} pinned=${thread?.pinnedAt !== null && thread?.pinnedAt !== undefined}`,
             `Context: ${tokens !== null ? `${tokens.toLocaleString()} tokens` : "unknown"} (auto-compact at ${config.managerCompactTokens.toLocaleString()})`,
+            `PR comment wake-ups (this thread): users=${prComments.users}, bots=${prComments.bots}${config.notifyPrComments ? "" : " (disabled globally via notifyPrComments=false)"}`,
             `Workstream worker defaults: ${JSON.stringify(store.workerExecution(ws))}`,
             `Links: ${store.links(ws).join(", ") || "none"}`,
             `Orchestrator config: reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), notifyPrComments=${config.notifyPrComments}, workerRotateTokens=${config.workerRotateTokens}`,
@@ -3299,7 +3347,16 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             await bb.sdk.threads.unpin({ threadId });
             changes.push("pinned=false");
           }
-          if (changes.length === 0) return errorText("Pass model, reasoningLevel, title, or pinned to update.");
+          if (args.prCommentsUsers !== undefined || args.prCommentsBots !== undefined) {
+            const nextPrefs = updateWorkstreamPrComments(ws, {
+              ...(args.prCommentsUsers !== undefined ? { users: args.prCommentsUsers } : {}),
+              ...(args.prCommentsBots !== undefined ? { bots: args.prCommentsBots } : {}),
+            });
+            changes.push(`prComments(users=${nextPrefs.users}, bots=${nextPrefs.bots})`);
+          }
+          if (changes.length === 0) {
+            return errorText("Pass model, reasoningLevel, title, pinned, prCommentsUsers, or prCommentsBots to update.");
+          }
           store.event("session-updated", changes.join(", "), ws.name);
           publish();
           return `Updated Ariadne session: ${changes.join(", ")}. Model/reasoning changes apply starting on the next turn.`;
@@ -3342,7 +3399,14 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             store.updateWorkstream(ws.name, { links: merged });
             notes.push(`links=${merged.length}`);
           }
-          if (notes.length === 0) return errorText("Specify worker defaults or link changes.");
+          if (args.prCommentsUsers !== undefined || args.prCommentsBots !== undefined) {
+            const nextPrefs = updateWorkstreamPrComments(ws, {
+              ...(args.prCommentsUsers !== undefined ? { users: args.prCommentsUsers } : {}),
+              ...(args.prCommentsBots !== undefined ? { bots: args.prCommentsBots } : {}),
+            });
+            notes.push(`prComments(users=${nextPrefs.users}, bots=${nextPrefs.bots})`);
+          }
+          if (notes.length === 0) return errorText("Specify worker defaults, link changes, or PR comment toggles.");
           store.event("workstream-defaults-updated", notes.join("; "), ws.name);
           publish();
           return `Updated workstream "${ws.name}": ${notes.join("; ")}.`;
@@ -3354,6 +3418,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           }
           config = await settings.experimental_set(args.configPatch);
           store.event("config-updated", JSON.stringify(args.configPatch), ws.name);
+          publish();
           kickReconciler();
           return `Updated orchestrator settings: ${JSON.stringify(args.configPatch)}.`;
         }
@@ -4197,6 +4262,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
   bb.rpc.register(rpcContract, {
     overview: async () => ({
       workstreams: await Promise.all(store.workstreams().map(workstreamView)),
+      notifyPrCommentsGlobal: config.notifyPrComments,
     }),
     projects: async () => {
       const projects = await bb.sdk.projects.list({ includePersonal: true });
@@ -4209,9 +4275,17 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     },
     agent_defaults_get: async () => getAgentDefaults(),
     agent_defaults_set: async (next) => setAgentDefaults(next),
-    workstream_create: async ({ name, projectId, links, ariadne, worker }) => ({
-      ariadneThreadId: await createWorkstream(name, projectId, links, { ariadne, worker }),
+    workstream_create: async ({ name, projectId, links, ariadne, worker, prComments }) => ({
+      ariadneThreadId: await createWorkstream(name, projectId, links, { ariadne, worker, prComments }),
     }),
+    workstream_pr_comments_set: async ({ name, users, bots }) => {
+      const ws = store.workstream(name);
+      if (ws === undefined) throw new Error(`No workstream ${name}.`);
+      return updateWorkstreamPrComments(ws, {
+        ...(users !== undefined ? { users } : {}),
+        ...(bots !== undefined ? { bots } : {}),
+      });
+    },
     workstream_archive: async ({ name }) => {
       const ws = store.workstream(name);
       if (ws === undefined) throw new Error(`No workstream ${name}.`);
@@ -4498,6 +4572,51 @@ Verify each finding against the original task contract, fix real bugs, re-run te
           async run() {
             await reconcileOnce();
             return { exitCode: 0, stdout: "Reconciled." };
+          },
+        }),
+        "pr-comments": cliCommand({
+          summary: "Show or toggle per-workstream PR comment wake-ups for users and bots",
+          positionals: [{ name: "workstream", description: "Workstream name (defaults to invoking Ariadne thread)", required: false }],
+          options: {
+            users: { type: "string", description: "Wake on user PR comments: on|off" },
+            bots: { type: "string", description: "Wake on bot PR comments: on|off" },
+          },
+          async run(input, ctx) {
+            const ws = input.positionals.workstream
+              ? store.workstream(input.positionals.workstream)
+              : ctx.threadId
+                ? store.workstreamByAriadne(ctx.threadId)
+                : undefined;
+            if (ws === undefined) {
+              throw new PluginCliError("no workstream", {
+                code: "missing_workstream",
+                hint: "Pass a workstream name or run inside an Ariadne thread.",
+              });
+            }
+            const parseOnOff = (raw: string | undefined, flag: string): boolean | undefined => {
+              if (raw === undefined) return undefined;
+              const v = raw.trim().toLowerCase();
+              if (v === "on" || v === "true" || v === "1") return true;
+              if (v === "off" || v === "false" || v === "0") return false;
+              throw new PluginCliError(`invalid ${flag}: ${raw}`, {
+                code: "invalid_toggle",
+                hint: "Use on or off (or true/false).",
+              });
+            };
+            const users = parseOnOff(input.options.users, "--users");
+            const bots = parseOnOff(input.options.bots, "--bots");
+            const prefs =
+              users !== undefined || bots !== undefined
+                ? updateWorkstreamPrComments(ws, {
+                    ...(users !== undefined ? { users } : {}),
+                    ...(bots !== undefined ? { bots } : {}),
+                  })
+                : store.prCommentPrefs(ws);
+            const globalNote = config.notifyPrComments ? "" : " (global notifyPrComments=false)";
+            return {
+              exitCode: 0,
+              stdout: `${ws.name}: users=${prefs.users ? "on" : "off"} bots=${prefs.bots ? "on" : "off"}${globalNote}`,
+            };
           },
         }),
         notes: cliCommand({

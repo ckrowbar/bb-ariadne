@@ -2465,6 +2465,222 @@ test("environment PRs enrich headSha/failedNames/review ID on actionable states,
   await harness.lifecycle.dispose();
 });
 
+test("per-workstream PR comment toggles independently control user and bot wake-ups across RPC, session tool, CLI, and mute/unmute", async () => {
+  const prByEnv = new Map<string, Record<string, unknown>>();
+  const { bb, harness } = makeHarness({
+    prByEnv,
+    settings: {
+      githubTokenCommand: "echo fake-token",
+      notifyPrComments: true,
+      ignoredCommentAuthors: "noisy-ci[bot]",
+      verifyByDefault: false,
+    },
+  });
+  await plugin(bb);
+
+  const wsBots = (await harness.behavior.callRpc("workstream_create", {
+    name: "ws-bots",
+    projectId: "proj_p",
+    links: [],
+    prComments: { users: false, bots: true },
+  })) as { ariadneThreadId: string };
+  const wsUsers = (await harness.behavior.callRpc("workstream_create", {
+    name: "ws-users",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+
+  const overview = (await harness.behavior.callRpc("overview", null)) as {
+    notifyPrCommentsGlobal: boolean;
+    workstreams: { name: string; prComments: { users: boolean; bots: boolean } }[];
+  };
+  assert.equal(overview.notifyPrCommentsGlobal, true);
+  assert.deepEqual(overview.workstreams.find((w) => w.name === "ws-bots")?.prComments, { users: false, bots: true });
+  assert.deepEqual(overview.workstreams.find((w) => w.name === "ws-users")?.prComments, { users: true, bots: false });
+
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Bot PR task", prompt: "Do task", verifyMode: "off" },
+    { threadId: wsBots.ariadneThreadId },
+  );
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "User PR task", prompt: "Do task", verifyMode: "off" },
+    { threadId: wsUsers.ariadneThreadId },
+  );
+
+  const botTask = ((await harness.behavior.callRpc("board", { workstream: "ws-bots" })) as {
+    tasks: { id: string; workerThreadId: string; environmentId: string }[];
+  }).tasks[0]!;
+  const userTask = ((await harness.behavior.callRpc("board", { workstream: "ws-users" })) as {
+    tasks: { id: string; workerThreadId: string; environmentId: string }[];
+  }).tasks[0]!;
+
+  prByEnv.set(botTask.environmentId, {
+    number: 11,
+    title: "Bot PR",
+    url: "https://github.com/acme/app/pull/11",
+    state: "open",
+    attention: "none",
+    checks: { state: "passing", passedCount: 1, failedCount: 0, pendingCount: 0 },
+    updatedAt: "2026-12-01T10:00:00Z",
+    review: { state: "none" },
+    mergeability: { state: "mergeable" },
+  });
+  prByEnv.set(userTask.environmentId, {
+    number: 22,
+    title: "User PR",
+    url: "https://github.com/acme/app/pull/22",
+    state: "open",
+    attention: "none",
+    checks: { state: "passing", passedCount: 1, failedCount: 0, pendingCount: 0 },
+    updatedAt: "2026-12-01T10:00:00Z",
+    review: { state: "none" },
+    mergeability: { state: "mergeable" },
+  });
+
+  await harness.behavior.callAgentTool(
+    "ariadne_report",
+    { status: "done", note: "PR 11 open", prUrl: "https://github.com/acme/app/pull/11" },
+    { threadId: botTask.workerThreadId },
+  );
+  await harness.behavior.callAgentTool(
+    "ariadne_report",
+    { status: "done", note: "PR 22 open", prUrl: "https://github.com/acme/app/pull/22" },
+    { threadId: userTask.workerThreadId },
+  );
+
+  const commentsByPr = new Map<number, Record<string, unknown>[]>([
+    [11, []],
+    [22, []],
+  ]);
+  const fetchCountByPr = new Map<number, number>([
+    [11, 0],
+    [22, 0],
+  ]);
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL) => {
+    const url = String(input);
+    const match = /\/acme\/app\/(?:issues|pulls)\/(\d+)\//.exec(url);
+    const prNum = match ? Number(match[1]) : 0;
+    if (prNum === 11 || prNum === 22) {
+      fetchCountByPr.set(prNum, (fetchCountByPr.get(prNum) ?? 0) + 1);
+      if (url.includes("/issues/")) {
+        return new Response(JSON.stringify(commentsByPr.get(prNum) ?? []), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    return new Response("unexpected: " + url, { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Initial seed is silent for both workstreams.
+    let sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(
+      harness.inspection.sdk
+        .callsTo("threads.send")
+        .slice(sendsBefore)
+        .filter((c) => (c[0] as { input: { text: string }[] }).input[0]?.text.includes("New PR comment")).length,
+      0,
+    );
+
+    // 2. Both PRs get a human comment, a helpful bot comment, and an ignored bot comment.
+    const batch = [
+      { id: 1, user: { login: "alice", type: "User" }, body: "Human review note", html_url: "u1", created_at: "2026-12-01T10:01:00Z" },
+      { id: 2, user: { login: "review-agent[bot]", type: "Bot" }, body: "P1 finding from bot", html_url: "u2", created_at: "2026-12-01T10:02:00Z" },
+      { id: 3, user: { login: "noisy-ci[bot]", type: "Bot" }, body: "Ignored CI table", html_url: "u3", created_at: "2026-12-01T10:03:00Z" },
+    ];
+    commentsByPr.set(11, batch);
+    commentsByPr.set(22, batch);
+    prByEnv.set(botTask.environmentId, { ...prByEnv.get(botTask.environmentId)!, updatedAt: "2026-12-01T10:03:00Z" });
+    prByEnv.set(userTask.environmentId, { ...prByEnv.get(userTask.environmentId)!, updatedAt: "2026-12-01T10:03:00Z" });
+
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    const sends = harness.inspection.sdk.callsTo("threads.send").slice(sendsBefore);
+    const botMsg = sends
+      .filter((c) => (c[0] as { threadId: string }).threadId === wsBots.ariadneThreadId)
+      .map((c) => (c[0] as { input: { text: string }[] }).input[0]?.text ?? "")
+      .join("\n");
+    const userMsg = sends
+      .filter((c) => (c[0] as { threadId: string }).threadId === wsUsers.ariadneThreadId)
+      .map((c) => (c[0] as { input: { text: string }[] }).input[0]?.text ?? "")
+      .join("\n");
+
+    assert.match(botMsg, /P1 finding from bot/);
+    assert.doesNotMatch(botMsg, /Human review note/);
+    assert.doesNotMatch(botMsg, /Ignored CI table/);
+
+    assert.match(userMsg, /Human review note/);
+    assert.doesNotMatch(userMsg, /P1 finding from bot/);
+    assert.doesNotMatch(userMsg, /Ignored CI table/);
+
+    // 3. Mute ws-users completely via RPC -> zero comment fetches on PR 22 while muted.
+    const muted = (await harness.behavior.callRpc("workstream_pr_comments_set", {
+      name: "ws-users",
+      users: false,
+      bots: false,
+    })) as { users: boolean; bots: boolean };
+    assert.deepEqual(muted, { users: false, bots: false });
+
+    fetchCountByPr.set(22, 0);
+    commentsByPr.set(22, [
+      ...batch,
+      { id: 4, user: { login: "alice", type: "User" }, body: "Posted while muted", html_url: "u4", created_at: "2026-12-01T10:05:00Z" },
+    ]);
+    prByEnv.set(userTask.environmentId, { ...prByEnv.get(userTask.environmentId)!, updatedAt: "2026-12-01T10:05:00Z" });
+    await harness.behavior.runCli(["reconcile"]);
+    assert.equal(fetchCountByPr.get(22), 0, "fully muted workstream must not poll GitHub comments");
+
+    // 4. Re-enable both via ariadne_session -> silently re-seeds (does NOT replay #4), then wakes on #5 + #6.
+    await harness.behavior.callAgentTool(
+      "ariadne_session",
+      { action: "update", prCommentsUsers: true, prCommentsBots: true },
+      { threadId: wsUsers.ariadneThreadId },
+    );
+    const statusText = String(
+      await harness.behavior.callAgentTool("ariadne_session", { action: "status" }, { threadId: wsUsers.ariadneThreadId }),
+    );
+    assert.match(statusText, /PR comment wake-ups \(this thread\): users=true, bots=true/);
+
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    const afterUnmute = harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBefore)
+      .filter((c) => (c[0] as { threadId: string }).threadId === wsUsers.ariadneThreadId);
+    assert.equal(afterUnmute.length, 0, "re-enabling from fully muted must re-seed silently without replaying old comments");
+
+    commentsByPr.set(22, [
+      ...commentsByPr.get(22)!,
+      { id: 5, user: { login: "bob", type: "User" }, body: "Fresh user comment", html_url: "u5", created_at: "2026-12-01T10:07:00Z" },
+      { id: 6, user: { login: "review-agent[bot]", type: "Bot" }, body: "Fresh bot comment", html_url: "u6", created_at: "2026-12-01T10:08:00Z" },
+    ]);
+    prByEnv.set(userTask.environmentId, { ...prByEnv.get(userTask.environmentId)!, updatedAt: "2026-12-01T10:08:00Z" });
+    sendsBefore = harness.inspection.sdk.callsTo("threads.send").length;
+    await harness.behavior.runCli(["reconcile"]);
+    const freshMsg = harness.inspection.sdk
+      .callsTo("threads.send")
+      .slice(sendsBefore)
+      .filter((c) => (c[0] as { threadId: string }).threadId === wsUsers.ariadneThreadId)
+      .map((c) => (c[0] as { input: { text: string }[] }).input[0]?.text ?? "")
+      .join("\n");
+    assert.match(freshMsg, /Fresh user comment/);
+    assert.match(freshMsg, /Fresh bot comment/);
+
+    // 5. CLI subcommand toggles and reports per-workstream state.
+    const cliRes = await harness.behavior.runCli(["pr-comments", "ws-users", "--bots", "off"]);
+    assert.equal(cliRes.exitCode, 0);
+    assert.match(cliRes.stdout, /ws-users: users=on bots=off/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  await harness.lifecycle.dispose();
+});
+
 test("plugin imports only public SDK surfaces", async () => {
   const scan = await experimental_scanPublicSdkOnly(PACKAGE_ROOT, {
     allow: [
