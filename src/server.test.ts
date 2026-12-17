@@ -31,6 +31,7 @@ function makeHarness(overrides?: {
   prByEnv?: Map<string, Record<string, unknown>>;
   contextTokensByThread?: Map<string, number>;
   diffFilesByEnv?: Map<string, { path: string; changeKind: "modified"; additions: number; deletions: number }[]>;
+  onCompact?: (threadId: string) => Promise<void> | void;
 }) {
   let threadSeq = 1;
   let envSeq = 1;
@@ -208,7 +209,10 @@ function makeHarness(overrides?: {
           return { ok: true };
         },
         stop: async () => ({ ok: true }),
-        compact: async () => ({ ok: true }),
+        compact: async ({ threadId }: { threadId: string }) => {
+          await overrides?.onCompact?.(threadId);
+          return { ok: true };
+        },
         output: async () => ({ output: "worker output summary" }),
         context: async ({ threadId }: { threadId: string }) => {
           const used = contextTokensByThread.get(threadId);
@@ -3058,6 +3062,224 @@ test("ariadne_task_update refreshes stale PR state when marking a task done and 
   assert.ok(!boardOut.includes("checks pending"), boardOut);
 
   await harness.lifecycle.dispose();
+});
+
+test("verifier thread crashes retry on transient errors and escalate without blaming worker code", async () => {
+  await withOfflineFetch(async () => {
+    const realNow = Date.now;
+    let clockOffset = 0;
+    Date.now = () => realNow() + clockOffset;
+
+    try {
+      const { bb, harness, threads } = makeHarness({ settings: { maxVerifyRetries: 1 } });
+      await plugin(bb);
+
+      const ws = (await harness.behavior.callRpc("workstream_create", {
+        name: "verify-crash-ws",
+        projectId: "proj_p",
+        links: [],
+      })) as { ariadneThreadId: string };
+
+      await harness.behavior.callAgentTool(
+        "ariadne_spawn_worker",
+        { title: "PR task", prompt: "Implement feature", verifyMode: "always" },
+        { threadId: ws.ariadneThreadId },
+      );
+      await harness.behavior.callAgentTool(
+        "ariadne_spawn_worker",
+        { title: "Local task", prompt: "Refactor locally", verifyMode: "always" },
+        { threadId: ws.ariadneThreadId },
+      );
+
+      let board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as {
+        tasks: {
+          id: string;
+          title: string;
+          status: string;
+          workerThreadId: string;
+          reactionCounts: Record<string, number>;
+          runs: { role: string; threadId: string; status: string }[];
+        }[];
+      };
+      const prTask = board.tasks.find((t) => t.title === "PR task")!;
+      const localTask = board.tasks.find((t) => t.title === "Local task")!;
+
+      // 1. Worker reports done with PR -> verifier 1 spawns, then crashes transiently with undici `fetch failed`.
+      await harness.behavior.callAgentTool(
+        "ariadne_report",
+        { status: "done", note: "Opened PR #77", prUrl: "https://github.com/acme/app/pull/77" },
+        { threadId: prTask.workerThreadId },
+      );
+      board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+      const v1 = board.tasks.find((t) => t.id === prTask.id)!.runs.find((r) => r.role === "verifier" && r.status === "running")!;
+
+      const sendsBeforeCrash = harness.inspection.sdk.callsTo("threads.send").length;
+      await harness.behavior.emitThreadEvent("thread.failed", {
+        thread: { ...threads.get(v1.threadId)!, status: "error" },
+        error: "TypeError: fetch failed",
+      });
+
+      board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+      const afterV1Crash = board.tasks.find((t) => t.id === prTask.id)!;
+      assert.equal(afterV1Crash.status, "verifying", "task remains verifying while transient retry is pending");
+      assert.equal(afterV1Crash.runs.find((r) => r.threadId === v1.threadId)?.status, "failed");
+      assert.equal(afterV1Crash.reactionCounts.verify_failed ?? 0, 0, "transient verifier crash must not burn maxVerifyRetries");
+      assert.equal(
+        harness.inspection.sdk.callsTo("threads.send").slice(sendsBeforeCrash).length,
+        0,
+        "transient verifier crash must not steer coding worker or spam Ariadne",
+      );
+
+      // Before 15s backoff elapses: no retry spawned yet.
+      await harness.behavior.runCli(["reconcile"]);
+      board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+      assert.equal(board.tasks.find((t) => t.id === prTask.id)!.runs.filter((r) => r.role === "verifier").length, 1);
+
+      // After 16s backoff: fresh verifier 2 spawns and passes -> moves task to in-review.
+      clockOffset += 16_000;
+      await harness.behavior.runCli(["reconcile"]);
+      board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+      const v2 = board.tasks.find((t) => t.id === prTask.id)!.runs.find((r) => r.role === "verifier" && r.status === "running")!;
+      assert.notEqual(v2.threadId, v1.threadId);
+
+      await harness.behavior.callAgentTool(
+        "ariadne_verify_verdict",
+        { verdict: "pass", summary: "All checks green" },
+        { threadId: v2.threadId },
+      );
+      board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+      assert.equal(board.tasks.find((t) => t.id === prTask.id)!.status, "in-review");
+
+      // 2. Exhaust all transient retries on manual re-verify -> escalates to Ariadne, returns PR task to in-review, never steers worker.
+      await harness.behavior.callAgentTool(
+        "ariadne_verify",
+        { taskId: prTask.id, focus: "double-check edge cases" },
+        { threadId: ws.ariadneThreadId },
+      );
+      const transientErrors = ["RESOURCE_EXHAUSTED: quota exceeded", "TypeError: terminated", "connect ETIMEDOUT 10.0.0.1:443"];
+      const sendsBeforeExhaust = harness.inspection.sdk.callsTo("threads.send").length;
+      for (let i = 0; i < transientErrors.length; i++) {
+        board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+        const activeV = board.tasks.find((t) => t.id === prTask.id)!.runs.find((r) => r.role === "verifier" && r.status === "running")!;
+        await harness.behavior.emitThreadEvent("thread.failed", {
+          thread: { ...threads.get(activeV.threadId)!, status: "error" },
+          error: transientErrors[i]!,
+        });
+        if (i < transientErrors.length - 1) {
+          clockOffset += i === 0 ? 16_000 : 46_000;
+          await harness.behavior.runCli(["reconcile"]);
+        }
+      }
+      board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+      const afterExhaust = board.tasks.find((t) => t.id === prTask.id)!;
+      assert.equal(afterExhaust.status, "in-review", "open PR task moves back to in-review when verifier crashes exhaust retries");
+      assert.equal(afterExhaust.reactionCounts.verify_failed ?? 0, 0, "exhausted verifier crash must not burn verify_failed");
+      const exhaustSends = harness.inspection.sdk.callsTo("threads.send").slice(sendsBeforeExhaust);
+      assert.equal(
+        exhaustSends.filter((c) => (c[0] as { threadId: string }).threadId === prTask.workerThreadId).length,
+        0,
+        "coding worker must never be steered with a fake rejection on verifier crash",
+      );
+      assert.ok(
+        exhaustSends.some((c) => {
+          const arg = c[0] as { threadId: string; input: { text: string }[] };
+          return arg.threadId === ws.ariadneThreadId && arg.input[0]!.text.includes("Worker code was not rejected");
+        }),
+        "Ariadne receives clean verifier crash escalation",
+      );
+
+      // 3. Non-transient crash on a task without an open PR -> escalates immediately without retry and marks task blocked.
+      await harness.behavior.callAgentTool(
+        "ariadne_report",
+        { status: "done", note: "Finished local refactor" },
+        { threadId: localTask.workerThreadId },
+      );
+      board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+      const localV = board.tasks.find((t) => t.id === localTask.id)!.runs.find((r) => r.role === "verifier" && r.status === "running")!;
+      const sendsBeforeNonTransient = harness.inspection.sdk.callsTo("threads.send").length;
+      await harness.behavior.emitThreadEvent("thread.failed", {
+        thread: { ...threads.get(localV.threadId)!, status: "error" },
+        error: "Invalid parameter: unknown model",
+      });
+      board = (await harness.behavior.callRpc("board", { workstream: "verify-crash-ws" })) as typeof board;
+      const afterLocalCrash = board.tasks.find((t) => t.id === localTask.id)!;
+      assert.equal(afterLocalCrash.status, "blocked");
+      assert.equal(afterLocalCrash.reactionCounts.verify_failed ?? 0, 0);
+      const nonTransientSends = harness.inspection.sdk.callsTo("threads.send").slice(sendsBeforeNonTransient);
+      assert.equal(
+        nonTransientSends.filter((c) => (c[0] as { threadId: string }).threadId === localTask.workerThreadId).length,
+        0,
+      );
+      assert.ok(
+        nonTransientSends.some((c) => (c[0] as { threadId: string }).threadId === ws.ariadneThreadId),
+      );
+
+      await harness.lifecycle.dispose();
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
+
+test("heavy manager auto-compaction retries after compact failure, respects cooldown, and re-compacts after regrowing into the same 20k bucket", async () => {
+  await withOfflineFetch(async () => {
+    const realNow = Date.now;
+    let clockOffset = 0;
+    Date.now = () => realNow() + clockOffset;
+
+    try {
+      const contextTokensByThread = new Map<string, number>();
+      let failNextCompact = true;
+      const { bb, harness } = makeHarness({
+        settings: { managerCompactTokens: 140_000 },
+        contextTokensByThread,
+        onCompact: () => {
+          if (failNextCompact) {
+            failNextCompact = false;
+            throw new Error("503 temporary compact failure");
+          }
+        },
+      });
+      await plugin(bb);
+
+      const { ariadneThreadId } = (await harness.behavior.callRpc("workstream_create", {
+        name: "compact-ws",
+        projectId: "proj_p",
+        links: [],
+      })) as { ariadneThreadId: string };
+
+      // 1. First compact attempt throws transiently -> must NOT suppress retry on the next tick.
+      contextTokensByThread.set(ariadneThreadId, 145_000);
+      await harness.behavior.runCli(["reconcile"]);
+      assert.equal(harness.inspection.sdk.callsTo("threads.compact").length, 1);
+
+      // 2. Next tick succeeds in the exact same 145k bucket.
+      await harness.behavior.runCli(["reconcile"]);
+      assert.equal(harness.inspection.sdk.callsTo("threads.compact").length, 2);
+
+      // 3. Immediate follow-up while still at 145k stays quiet during the 10-minute cooldown.
+      clockOffset += 60_000;
+      await harness.behavior.runCli(["reconcile"]);
+      assert.equal(harness.inspection.sdk.callsTo("threads.compact").length, 2);
+
+      // 4. Context drops below threshold (35k) and regrows to 148k (same 20k bucket "7"!) -> compacts immediately.
+      contextTokensByThread.set(ariadneThreadId, 35_000);
+      await harness.behavior.runCli(["reconcile"]);
+      contextTokensByThread.set(ariadneThreadId, 148_000);
+      clockOffset += 60_000;
+      await harness.behavior.runCli(["reconcile"]);
+      assert.equal(harness.inspection.sdk.callsTo("threads.compact").length, 3);
+
+      // 5. If context remains above threshold after compact, it compacts again once cooldown expires.
+      clockOffset += 10 * 60_000 + 1_000;
+      await harness.behavior.runCli(["reconcile"]);
+      assert.equal(harness.inspection.sdk.callsTo("threads.compact").length, 4);
+
+      await harness.lifecycle.dispose();
+    } finally {
+      Date.now = realNow;
+    }
+  });
 });
 
 test("plugin imports only public SDK surfaces", async () => {
