@@ -3,9 +3,11 @@ import { test } from "node:test";
 import type { PrSummary } from "./contract.ts";
 import {
   decidePrReaction,
+  decideVerifierCrash,
   evaluateStackReactionGuards,
   findResourceLockConflict,
   isTransientProviderError,
+  MANAGER_COMPACT_COOLDOWN_MS,
   orderTasksUpstreamFirst,
   shouldCompactManager,
   shouldRotateWorker,
@@ -498,9 +500,53 @@ test("isTransientProviderError distinguishes temporary gateway/network errors fr
   assert.equal(isTransientProviderError("API Error: 503 AI Gateway requires a foreground login. This is temporary."), true);
   assert.equal(isTransientProviderError("429 Too Many Requests"), true);
   assert.equal(isTransientProviderError("ECONNRESET socket hang up"), true);
+  assert.equal(isTransientProviderError("TypeError: fetch failed"), true);
+  assert.equal(isTransientProviderError("connect ETIMEDOUT 10.0.0.1:443"), true);
+  assert.equal(isTransientProviderError("getaddrinfo EAI_AGAIN api.example.com"), true);
+  assert.equal(isTransientProviderError("write EPIPE"), true);
+  assert.equal(isTransientProviderError("RESOURCE_EXHAUSTED: quota exceeded"), true);
+  assert.equal(isTransientProviderError("UND_ERR_SOCKET: other side closed"), true);
+  assert.equal(isTransientProviderError("Premature close"), true);
+  assert.equal(isTransientProviderError("TypeError: terminated"), true);
+  assert.equal(isTransientProviderError("TypeError: terminated\n    at Fetch.onAborted (node:internal/deps/undici/undici:1:1)"), true);
+  assert.equal(isTransientProviderError("terminated"), true);
+
   assert.equal(isTransientProviderError("Invalid parameter: unknown model foo"), false);
+  assert.equal(isTransientProviderError("HTTP 401 Unauthorized: invalid API key"), false);
+  assert.equal(isTransientProviderError("HTTP 403 Forbidden"), false);
+  assert.equal(isTransientProviderError("HTTP 400 Bad Request: context length exceeded"), false);
+  assert.equal(isTransientProviderError("Session terminated by user"), false);
+  assert.equal(isTransientProviderError("Account terminated"), false);
+  assert.equal(isTransientProviderError("Pipeline failed: exit code 1"), false);
   assert.equal(isTransientProviderError(""), false);
   assert.equal(isTransientProviderError(undefined), false);
+});
+
+test("decideVerifierCrash retries transient crashes with backoff and escalates non-transient or exhausted crashes", () => {
+  assert.deepEqual(decideVerifierCrash("TypeError: fetch failed", 0), {
+    kind: "retry",
+    attempt: 1,
+    maxAttempts: 2,
+    delayMs: 15_000,
+  });
+  assert.deepEqual(decideVerifierCrash("RESOURCE_EXHAUSTED", 1), {
+    kind: "retry",
+    attempt: 2,
+    maxAttempts: 2,
+    delayMs: 45_000,
+  });
+  assert.deepEqual(decideVerifierCrash("connect ETIMEDOUT", 2), {
+    kind: "escalate",
+    transient: true,
+    attemptsUsed: 2,
+    maxAttempts: 2,
+  });
+  assert.deepEqual(decideVerifierCrash("Invalid parameter: unknown model", 0), {
+    kind: "escalate",
+    transient: false,
+    attemptsUsed: 0,
+    maxAttempts: 2,
+  });
 });
 
 test("context rotation, manager compaction and verifier gating rules", () => {
@@ -511,6 +557,15 @@ test("context rotation, manager compaction and verifier gating rules", () => {
 
   assert.equal(shouldCompactManager(139_999, 140_000), false);
   assert.equal(shouldCompactManager(140_000, 140_000), true);
+  assert.equal(shouldCompactManager(145_000, 140_000, { lastCompactedAt: null, now: 1_000_000 }), true);
+  assert.equal(
+    shouldCompactManager(145_000, 140_000, { lastCompactedAt: 1_000_000, now: 1_000_000 + MANAGER_COMPACT_COOLDOWN_MS - 1 }),
+    false,
+  );
+  assert.equal(
+    shouldCompactManager(145_000, 140_000, { lastCompactedAt: 1_000_000, now: 1_000_000 + MANAGER_COMPACT_COOLDOWN_MS }),
+    true,
+  );
 
   assert.equal(shouldRunVerifier({ verifyMode: "off", verifyByDefault: true, hasEnvironment: true, hasPrOrDiff: true }), false);
   assert.equal(shouldRunVerifier({ verifyMode: "always", verifyByDefault: false, hasEnvironment: true, hasPrOrDiff: false }), true);

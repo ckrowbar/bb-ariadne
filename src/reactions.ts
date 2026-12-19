@@ -571,7 +571,7 @@ export function evaluateStackReactionGuards(
 }
 
 const TRANSIENT_ERROR_RE =
-  /\b(429|500|502|503|504|529)\b|temporar|overloaded|rate.?limit|timeout|timed out|econnreset|econnrefused|socket hang up|network|try again|unavailable|gateway/i;
+  /\b(429|500|502|503|504|529)\b|temporar|overloaded|rate.?limit|timeout|timed out|\b(econnreset|econnrefused|etimedout|eai_again|epipe)\b|socket hang up|fetch failed|other side closed|premature close|\bresource_exhausted\b|(?:^|:\s*)terminated(?:\r?\n|$)|network|try again|unavailable|gateway/i;
 
 /** Whether a failed provider turn looks transient enough for a bounded automatic retry. */
 export function isTransientProviderError(error: string | null | undefined): boolean {
@@ -579,14 +579,49 @@ export function isTransientProviderError(error: string | null | undefined): bool
   return TRANSIENT_ERROR_RE.test(error);
 }
 
+export const MAX_VERIFIER_TRANSIENT_RETRIES = 2;
+
+export type VerifierCrashDecision =
+  | { kind: "retry"; attempt: number; maxAttempts: number; delayMs: number }
+  | { kind: "escalate"; transient: boolean; attemptsUsed: number; maxAttempts: number };
+
+/** Decides whether a crashed hidden verifier thread should retry after backoff or escalate to Ariadne. */
+export function decideVerifierCrash(
+  error: string | null | undefined,
+  priorTransientAttempts: number,
+  maxTransientRetries = MAX_VERIFIER_TRANSIENT_RETRIES,
+): VerifierCrashDecision {
+  const transient = isTransientProviderError(error);
+  const maxAttempts = Math.max(0, Math.round(maxTransientRetries));
+  if (transient && priorTransientAttempts < maxAttempts) {
+    const attempt = priorTransientAttempts + 1;
+    const delayMs = attempt === 1 ? 15_000 : 45_000;
+    return { kind: "retry", attempt, maxAttempts, delayMs };
+  }
+  return { kind: "escalate", transient, attemptsUsed: priorTransientAttempts, maxAttempts };
+}
+
 /** Whether a worker thread should rotate to a fresh run on the same worktree before taking a new phase. */
 export function shouldRotateWorker(contextTokens: number | null, thresholdTokens: number): boolean {
   return thresholdTokens > 0 && contextTokens !== null && contextTokens >= thresholdTokens;
 }
 
+export const MANAGER_COMPACT_COOLDOWN_MS = 10 * 60_000;
+
 /** Whether an idle Ariadne manager thread should auto-compact to prevent context rot. */
-export function shouldCompactManager(contextTokens: number | null, thresholdTokens: number): boolean {
-  return thresholdTokens > 0 && contextTokens !== null && contextTokens >= thresholdTokens;
+export function shouldCompactManager(
+  contextTokens: number | null,
+  thresholdTokens: number,
+  opts?: { lastCompactedAt?: number | null; now?: number; cooldownMs?: number },
+): boolean {
+  if (thresholdTokens <= 0 || contextTokens === null || contextTokens < thresholdTokens) return false;
+  const last = opts?.lastCompactedAt ?? null;
+  if (last !== null) {
+    const now = opts?.now ?? Date.now();
+    const cooldownMs = opts?.cooldownMs ?? MANAGER_COMPACT_COOLDOWN_MS;
+    if (now - last < cooldownMs) return false;
+  }
+  return true;
 }
 
 /** Decides whether a task reporting `done` should run the hidden clean-context verifier. */

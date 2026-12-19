@@ -65,9 +65,11 @@ import { ariadneInstructions, MEMORY_INSTRUCTIONS, verifierInstructions, workerI
 import { WorkerTurns } from "./src/notifications.ts";
 import {
   decidePrReaction,
+  decideVerifierCrash,
   evaluateStackReactionGuards,
   findResourceLockConflict,
   isTransientProviderError,
+  MAX_VERIFIER_TRANSIENT_RETRIES,
   orderTasksUpstreamFirst,
   shouldCompactManager,
   shouldRotateWorker,
@@ -371,6 +373,33 @@ export default async function plugin(bb: BbPluginApi) {
     error: string;
   };
   const pendingManagerRetries = new Map<string, PendingManagerRetry>();
+
+  type PendingVerifierRetry = {
+    workstream: string;
+    attempt: number;
+    retryAt: number;
+    error: string;
+    workerSummary: string;
+    focus?: string;
+  };
+  const pendingVerifierRetries = new Map<string, PendingVerifierRetry>();
+  const lastVerifierInputs = new Map<string, { workstream: string; workerSummary: string; focus?: string }>();
+  const managerCompactedAt = new Map<string, number>();
+
+  function clearVerifierStateForTask(taskId: string) {
+    pendingVerifierRetries.delete(taskId);
+    lastVerifierInputs.delete(taskId);
+  }
+
+  function clearWorkstreamRuntimeState(workstream: string) {
+    managerCompactedAt.delete(workstream);
+    for (const [taskId, entry] of pendingVerifierRetries.entries()) {
+      if (entry.workstream === workstream) pendingVerifierRetries.delete(taskId);
+    }
+    for (const [taskId, entry] of lastVerifierInputs.entries()) {
+      if (entry.workstream === workstream) lastVerifierInputs.delete(taskId);
+    }
+  }
 
   function isManagedThread(threadId: string): boolean {
     return (
@@ -842,6 +871,7 @@ export default async function plugin(bb: BbPluginApi) {
         await detachWorkerTask(task.id, { reparentToNull: false, notifyAriadne: false });
       }
     }
+    clearWorkstreamRuntimeState(name);
     store.archiveWorkstream(name);
     syncingThreads.add(ws.ariadne_thread_id);
     try {
@@ -1464,12 +1494,16 @@ export default async function plugin(bb: BbPluginApi) {
     task: Task,
     workerSummary: string,
     focus?: string,
+    opts?: { preserveRetryState?: boolean },
   ): Promise<{ started: boolean; threadId?: string; reason?: string }> {
     const ws = store.workstream(task.workstream);
     if (ws === undefined) return { started: false, reason: "missing workstream" };
     const alreadyRunning = store.runsForTask(task.id).find((r) => r.role === "verifier" && r.status === "running");
     if (alreadyRunning !== undefined) {
       return { started: false, threadId: alreadyRunning.threadId, reason: "verifier already running" };
+    }
+    if (!opts?.preserveRetryState) {
+      pendingVerifierRetries.delete(task.id);
     }
     const environmentId = await environmentIdFor(task);
     if (environmentId === null) return { started: false, reason: "no environment" };
@@ -1501,6 +1535,7 @@ export default async function plugin(bb: BbPluginApi) {
       pluginMetadata: { role: "verifier", workstream: ws.name, ariadneThreadId: ws.ariadne_thread_id, taskId: task.id },
     });
 
+    lastVerifierInputs.set(task.id, { workstream: ws.name, workerSummary, focus });
     store.insertRun({
       taskId: task.id,
       workstream: ws.name,
@@ -1533,6 +1568,7 @@ export default async function plugin(bb: BbPluginApi) {
     const run = store.runByThread(verifierThreadId);
     if (run === undefined || run.role !== "verifier") return "Not a verifier run.";
     if (run.status !== "running") return "Verification already settled.";
+    clearVerifierStateForTask(run.taskId);
 
     const tokens = await readContextTokens(verifierThreadId);
     store.updateRunByThread(verifierThreadId, {
@@ -1626,6 +1662,81 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     return `Verification failed; escalated to Ariadne (retries exhausted).`;
   }
 
+  async function handleVerifierThreadFailure(verifierThreadId: string, error: string | null | undefined): Promise<void> {
+    const run = store.runByThread(verifierThreadId);
+    if (run === undefined || run.role !== "verifier" || run.status !== "running") return;
+
+    const errText = error?.trim() || "unknown error";
+    const tokens = await readContextTokens(verifierThreadId);
+    store.updateRunByThread(verifierThreadId, {
+      status: "failed",
+      summary: `Verifier thread failed: ${errText}`.slice(0, 2000),
+      contextTokens: tokens,
+      endedAt: Date.now(),
+    });
+    await cleanupHiddenThread(verifierThreadId);
+
+    const task = store.task(run.taskId);
+    const ws = task === undefined ? undefined : store.workstream(task.workstream);
+    if (task === undefined || ws === undefined || ws.archived_at !== null) {
+      clearVerifierStateForTask(run.taskId);
+      return;
+    }
+
+    const parkedOrTerminal =
+      task.status === "waiting" || task.status === "blocked" || task.status === "done" || task.status === "dropped";
+    if (parkedOrTerminal) {
+      clearVerifierStateForTask(task.id);
+      publish();
+      return;
+    }
+
+    const prior = pendingVerifierRetries.get(task.id);
+    const decision = decideVerifierCrash(errText, prior?.attempt ?? 0, MAX_VERIFIER_TRANSIENT_RETRIES);
+    if (decision.kind === "retry") {
+      const inputs = lastVerifierInputs.get(task.id) ?? {
+        workerSummary: prior?.workerSummary ?? task.summary ?? "",
+        focus: prior?.focus,
+      };
+      pendingVerifierRetries.set(task.id, {
+        workstream: ws.name,
+        attempt: decision.attempt,
+        retryAt: Date.now() + decision.delayMs,
+        error: errText,
+        workerSummary: inputs.workerSummary,
+        focus: inputs.focus,
+      });
+      store.event(
+        "verifier-retry-scheduled",
+        `attempt ${decision.attempt}/${decision.maxAttempts} in ${Math.round(decision.delayMs / 1000)}s: ${errText}`,
+        ws.name,
+        task.id,
+      );
+      publish();
+      kickReconciler();
+      return;
+    }
+
+    clearVerifierStateForTask(task.id);
+    const hasOpenPr = task.prUrl !== null && task.pr?.state !== "merged";
+    const nextStatus = hasOpenPr ? "in-review" : "blocked";
+    const handoff = [task.handoff, `Verifier crashed (${verifierThreadId}): ${errText}`]
+      .filter(Boolean)
+      .join("\n\n")
+      .slice(0, 6000);
+    store.updateTask(task.id, { status: nextStatus, handoff });
+    store.event("verifier-crashed", `${verifierThreadId}: ${errText}`, ws.name, task.id);
+    publish();
+    const retryNote = decision.transient
+      ? ` after ${decision.attemptsUsed}/${decision.maxAttempts} transient retries`
+      : "";
+    await tellAriadne(
+      ws.ariadne_thread_id,
+      `${PLUGIN_PREFIX} Verifier @thread:${verifierThreadId} for ${task.id} (${task.title}) crashed${retryNote} (${errText.slice(0, 300)}; status: ${nextStatus}). Worker code was not rejected; use ariadne_verify to re-run verification.`,
+      verifierThreadId,
+    );
+  }
+
   // ------------------------------------------------ worktree & branch cleanup
 
   /** What would be lost if this task's worktree disappeared, or null if nothing. */
@@ -1648,6 +1759,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
   async function dropTask(taskId: string): Promise<string> {
     const task = store.task(taskId);
     if (task === undefined) throw new Error(`No task ${taskId}.`);
+    clearVerifierStateForTask(taskId);
     store.updateTask(taskId, { status: "dropped" });
     store.cancelWatchesForTask(taskId);
     for (const run of store.runsForTask(taskId)) {
@@ -1998,6 +2110,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         isNotFound,
       );
       if (!gone) continue;
+      clearWorkstreamRuntimeState(ws.name);
       store.archiveWorkstream(ws.name);
       store.cancelWatchesForWorkstream(ws.name);
       store.event("workstream-orphaned", ws.ariadne_thread_id, ws.name);
@@ -2038,6 +2151,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     if (ws === undefined) return `No workstream ${name}; nothing to delete.`;
     deleting.add(name);
     try {
+      clearWorkstreamRuntimeState(name);
       store.cancelWatchesForWorkstream(name);
       const tasks = store.tasks(name);
       for (const task of tasks) {
@@ -2279,7 +2393,11 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         if (thread.status === "active" || thread.status === "starting" || thread.status === "pending") continue;
         const output = await bb.sdk.threads.output({ threadId: run.threadId }).catch(() => ({ output: null }));
         const summary = output.output?.trim().slice(0, 600) || `Verifier ended (${thread.status}) without calling ariadne_verify_verdict.`;
-        await settleVerification(run.threadId, { passed: false, summary });
+        if (thread.status === "error") {
+          await handleVerifierThreadFailure(run.threadId, summary);
+        } else {
+          await settleVerification(run.threadId, { passed: false, summary });
+        }
       } catch (error) {
         if (isNotFound(error)) {
           await settleVerification(run.threadId, { passed: false, summary: "Verifier thread disappeared before reporting." });
@@ -2714,19 +2832,73 @@ Verify each finding against the original task contract, fix real bugs, re-run te
 
   async function compactHeavyManagers() {
     if (config.managerCompactTokens <= 0) return;
+    const now = Date.now();
     for (const ws of store.workstreams().filter((w) => w.archived_at === null)) {
       try {
         const thread = await bb.sdk.threads.get({ threadId: ws.ariadne_thread_id }).catch(() => null);
         if (thread === null || thread.status !== "idle") continue;
         const tokens = await readContextTokens(ws.ariadne_thread_id);
-        if (!shouldCompactManager(tokens, config.managerCompactTokens)) continue;
-        const bucket = String(Math.floor((tokens ?? 0) / 20_000));
-        if (!store.digestChanged(`compact:${ws.name}`, bucket)) continue;
+        if (tokens === null) continue;
+        if (tokens < config.managerCompactTokens) {
+          managerCompactedAt.delete(ws.name);
+          continue;
+        }
+        const lastCompactedAt = managerCompactedAt.get(ws.name) ?? null;
+        if (!shouldCompactManager(tokens, config.managerCompactTokens, { lastCompactedAt, now })) continue;
         await bb.sdk.threads.compact({ threadId: ws.ariadne_thread_id });
+        managerCompactedAt.set(ws.name, now);
         store.event("manager-compacted", `${ws.ariadne_thread_id} at ${tokens} tokens`, ws.name);
       } catch (error) {
         bb.log.warn(`auto-compact manager ${ws.name} failed: ${String(error)}`);
       }
+    }
+  }
+
+  async function retryFailedVerifiers() {
+    const now = Date.now();
+    for (const [taskId, entry] of [...pendingVerifierRetries.entries()]) {
+      if (now < entry.retryAt) continue;
+      const task = store.task(taskId);
+      const ws = task === undefined ? undefined : store.workstream(task.workstream);
+      if (
+        task === undefined ||
+        ws === undefined ||
+        ws.archived_at !== null ||
+        task.status !== "verifying"
+      ) {
+        clearVerifierStateForTask(taskId);
+        continue;
+      }
+      if (store.runsForTask(taskId).some((r) => r.role === "verifier" && r.status === "running")) {
+        pendingVerifierRetries.delete(taskId);
+        continue;
+      }
+      entry.retryAt = Number.POSITIVE_INFINITY;
+      store.event("verifier-retried", `attempt ${entry.attempt}/${MAX_VERIFIER_TRANSIENT_RETRIES}`, ws.name, taskId);
+      let startError: string | null = null;
+      try {
+        const started = await startVerification(task, entry.workerSummary, entry.focus, { preserveRetryState: true });
+        if (!started.started) startError = started.reason ?? "unknown reason";
+      } catch (error) {
+        startError = String(error);
+      }
+      if (startError !== null) {
+        clearVerifierStateForTask(taskId);
+        const hasOpenPr = task.prUrl !== null && task.pr?.state !== "merged";
+        const nextStatus = hasOpenPr ? "in-review" : "blocked";
+        const handoff = [task.handoff, `Verifier retry failed to start: ${startError}`]
+          .filter(Boolean)
+          .join("\n\n")
+          .slice(0, 6000);
+        store.updateTask(taskId, { status: nextStatus, handoff });
+        store.event("verifier-crashed", `retry failed to start: ${startError}`, ws.name, taskId);
+        publish();
+        await tellAriadne(
+          ws.ariadne_thread_id,
+          `${PLUGIN_PREFIX} Verifier retry for ${task.id} (${task.title}) could not start (${startError.slice(0, 300)}; status: ${nextStatus}). Worker code was not rejected; use ariadne_verify to re-run verification.`,
+        );
+      }
+      markActivity();
     }
   }
 
@@ -2846,6 +3018,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         await syncWorkstreamChildren();
         await reconcileOrphanedVerifiers();
         await retryFailedManagers();
+        await retryFailedVerifiers();
 
         const digest = new Map<string, string[]>();
         const externalPrCache = new Map<string, Promise<ExternalPrState>>();
@@ -2909,6 +3082,11 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     let sleepMs = Math.max(10, Math.round(config.reconcileSeconds)) * 1000;
     const now = Date.now();
     for (const entry of pendingManagerRetries.values()) {
+      if (Number.isFinite(entry.retryAt)) {
+        sleepMs = Math.min(sleepMs, Math.max(250, entry.retryAt - now));
+      }
+    }
+    for (const entry of pendingVerifierRetries.values()) {
       if (Number.isFinite(entry.retryAt)) {
         sleepMs = Math.min(sleepMs, Math.max(250, entry.retryAt - now));
       }
@@ -3165,6 +3343,9 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         if (cycle !== null) return errorText(`Dependency cycle rejected: ${cycle.join(" -> ")}.`);
       }
       const updated = store.updateTask(taskId, { ...changes, ...(dependsOn !== undefined ? { dependsOn } : {}) })!;
+      if (changes.status !== undefined && changes.status !== "verifying") {
+        clearVerifierStateForTask(taskId);
+      }
       const prUrlChanged = changes.prUrl !== undefined && changes.prUrl !== task.prUrl;
       const prAlreadyTerminal = !prUrlChanged && (updated.pr?.state === "merged" || updated.pr?.state === "closed");
       if (
@@ -4178,6 +4359,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     pendingManagerRetries.delete(thread.id);
     const ws = store.workstreamByAriadne(thread.id);
     if (ws !== undefined) {
+      clearWorkstreamRuntimeState(ws.name);
       store.archiveWorkstream(ws.name);
       store.cancelWatchesForWorkstream(ws.name);
       publish();
@@ -4190,6 +4372,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
     const task = store.activeTaskByWorker(thread.id);
     if (task === undefined || deleting.has(task.workstream)) return;
     if (task.status === "running" || task.status === "blocked" || task.status === "waiting" || task.status === "verifying") {
+      clearVerifierStateForTask(task.id);
       store.updateTask(task.id, { status: "dropped" });
       store.cancelWatchesForTask(task.id);
     }
@@ -4317,10 +4500,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
 
     const run = store.runByThread(thread.id);
     if (run !== undefined && run.role === "verifier") {
-      await settleVerification(thread.id, {
-        passed: false,
-        summary: `Verifier thread failed: ${error ?? "unknown error"}`,
-      });
+      await handleVerifierThreadFailure(thread.id, error);
       return;
     }
 
@@ -4370,6 +4550,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       const ws = store.workstream(name);
       if (ws === undefined) throw new Error(`No workstream ${name}.`);
       await bb.sdk.threads.archive({ threadId: ws.ariadne_thread_id });
+      clearWorkstreamRuntimeState(name);
       store.archiveWorkstream(name);
       store.cancelWatchesForWorkstream(name);
       publish();
@@ -4381,6 +4562,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       const ws = store.workstream(name);
       if (ws === undefined) throw new Error(`No workstream ${name}.`);
       await bb.sdk.threads.compact({ threadId: ws.ariadne_thread_id });
+      managerCompactedAt.set(name, Date.now());
       store.event("manager-compacted", `${ws.ariadne_thread_id} (manual)`, name);
       return { ok: true, detail: `Requested compaction for ${name}.` };
     },
