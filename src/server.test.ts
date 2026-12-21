@@ -3282,6 +3282,142 @@ test("heavy manager auto-compaction retries after compact failure, respects cool
   });
 });
 
+test("detached Ariadne manager thread can be adopted as a worker and follows worker lifecycle cleanly", async () => {
+  const { bb, harness, threads } = makeHarness();
+  await plugin(bb);
+
+  const oldWs = (await harness.behavior.callRpc("workstream_create", {
+    name: "old-ws",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+  const oldWs2 = (await harness.behavior.callRpc("workstream_create", {
+    name: "old-ws-2",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+  const keepWs = (await harness.behavior.callRpc("workstream_create", {
+    name: "keep-ws",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+  const newWs = (await harness.behavior.callRpc("workstream_create", {
+    name: "new-ws",
+    projectId: "proj_p",
+    links: [],
+  })) as { ariadneThreadId: string };
+
+  // Active Ariadne manager thread cannot be adopted as a worker.
+  const activeAdoptFail = await harness.behavior.runCli(["adopt-worker", "new-ws", oldWs.ariadneThreadId]);
+  assert.notEqual(activeAdoptFail.exitCode, 0);
+  assert.match(activeAdoptFail.stderr ?? "", /already an Ariadne manager thread/);
+
+  // Detach old-ws and adopt its thread as a worker under new-ws.
+  const detachRes = await harness.behavior.runCli(["detach", "old-ws"]);
+  assert.equal(detachRes.exitCode, 0);
+
+  const adoptWorkerRes = await harness.behavior.runCli(["adopt-worker", "new-ws", oldWs.ariadneThreadId]);
+  assert.equal(adoptWorkerRes.exitCode, 0);
+  assert.equal(threads.get(oldWs.ariadneThreadId)?.parentThreadId, newWs.ariadneThreadId);
+  assert.equal(threads.get(oldWs.ariadneThreadId)?.title, "🧵 old-ws");
+
+  const workerCfg = await harness.behavior.resolveAgentConfiguration(
+    makePluginAgentConfigurationContext({ thread: { id: oldWs.ariadneThreadId } }),
+  );
+  assert.ok(workerCfg.tools.some((t) => t.name === "ariadne_report"));
+  assert.ok(!workerCfg.tools.some((t) => t.name === "ariadne_spawn_worker"));
+
+  const ctx = (await harness.behavior.callRpc("thread_context", { threadId: oldWs.ariadneThreadId })) as {
+    role: string;
+    workstream: string | null;
+    taskId: string | null;
+  };
+  assert.equal(ctx.role, "worker");
+  assert.equal(ctx.workstream, "new-ws");
+  assert.ok(ctx.taskId !== null);
+
+  // Promoting an active worker back to Ariadne must fail instead of resurrecting old-ws.
+  const promoteWorkerFail = await harness.behavior.runCli(["adopt", "--thread", oldWs.ariadneThreadId]);
+  assert.notEqual(promoteWorkerFail.exitCode, 0);
+  assert.match(promoteWorkerFail.stderr ?? "", /active Ariadne worker/);
+
+  // Renaming the adopted thread syncs the task title in new-ws and preserves the worker mark.
+  threads.set(oldWs.ariadneThreadId, { ...threads.get(oldWs.ariadneThreadId)!, title: "Renamed dev setup" });
+  await harness.behavior.runCli(["reconcile"]);
+  assert.equal(threads.get(oldWs.ariadneThreadId)?.title, "🧵 Renamed dev setup");
+  let board = (await harness.behavior.callRpc("board", { workstream: "new-ws" })) as {
+    tasks: { id: string; workerThreadId: string | null; status: string; title: string }[];
+  };
+  assert.equal(board.tasks.find((t) => t.id === ctx.taskId)?.title, "Renamed dev setup");
+
+  // Deleting the old detached workstream keeps the reassigned worker thread alive.
+  const delRes = (await harness.behavior.callRpc("workstream_delete", { name: "old-ws" })) as { detail: string };
+  assert.match(delRes.detail, /kept \(active worker in new-ws\)/);
+  assert.equal(threads.get(oldWs.ariadneThreadId)?.deletedAt, null);
+  assert.equal(threads.get(oldWs.ariadneThreadId)?.archivedAt, null);
+
+  // Sidebar reparenting auto-adopts and auto-detaches a detached Ariadne thread, and archive drops its worker task.
+  await harness.behavior.runCli(["detach", "old-ws-2"]);
+  threads.set(oldWs2.ariadneThreadId, { ...threads.get(oldWs2.ariadneThreadId)!, parentThreadId: newWs.ariadneThreadId });
+  await harness.behavior.runCli(["reconcile"]);
+  board = (await harness.behavior.callRpc("board", { workstream: "new-ws" })) as {
+    tasks: { id: string; workerThreadId: string | null; status: string; title: string }[];
+  };
+  const adopted2 = board.tasks.find((t) => t.workerThreadId === oldWs2.ariadneThreadId);
+  assert.ok(adopted2 !== undefined, "detached Ariadne thread reparented under new-ws auto-adopts");
+
+  // Archiving that worker drops its task in new-ws; unarchiving must NOT resurrect detached old-ws-2.
+  const retired2 = { ...threads.get(oldWs2.ariadneThreadId)!, archivedAt: Date.now() };
+  threads.set(oldWs2.ariadneThreadId, retired2);
+  await harness.behavior.emitThreadEvent("thread.archived", { thread: retired2 });
+  board = (await harness.behavior.callRpc("board", { workstream: "new-ws" })) as {
+    tasks: { id: string; workerThreadId: string | null; status: string; title: string }[];
+  };
+  assert.equal(board.tasks.find((t) => t.id === adopted2.id)?.status, "dropped");
+
+  const unarchived2 = { ...retired2, archivedAt: null };
+  threads.set(oldWs2.ariadneThreadId, unarchived2);
+  await harness.behavior.emitThreadEvent("thread.unarchived", { thread: unarchived2 });
+  const unarchived2Ctx = (await harness.behavior.callRpc("thread_context", { threadId: oldWs2.ariadneThreadId })) as {
+    role: string;
+    workstream: string | null;
+  };
+  assert.equal(unarchived2Ctx.role, "worker", "unarchiving a formerly-Ariadne worker must not resurrect its old workstream");
+  assert.equal(unarchived2Ctx.workstream, "new-ws");
+
+  // Detaching it back to a standalone thread, then archiving and unarchiving it, also must not resurrect old-ws-2.
+  const detachWorker2 = await harness.behavior.runCli(["detach-worker", adopted2.id]);
+  assert.equal(detachWorker2.exitCode, 0);
+  const retiredStandalone2 = { ...threads.get(oldWs2.ariadneThreadId)!, archivedAt: Date.now() };
+  threads.set(oldWs2.ariadneThreadId, retiredStandalone2);
+  await harness.behavior.emitThreadEvent("thread.archived", { thread: retiredStandalone2 });
+  const unarchivedStandalone2 = { ...retiredStandalone2, archivedAt: null };
+  threads.set(oldWs2.ariadneThreadId, unarchivedStandalone2);
+  await harness.behavior.emitThreadEvent("thread.unarchived", { thread: unarchivedStandalone2 });
+  const standalone2Ctx = (await harness.behavior.callRpc("thread_context", { threadId: oldWs2.ariadneThreadId })) as {
+    role: string;
+  };
+  assert.equal(standalone2Ctx.role, "none", "unarchiving a detached standalone thread must not resurrect its old workstream");
+
+  // Archiving and unarchiving a non-detached Ariadne thread still round-trips cleanly.
+  const retiredKeep = { ...threads.get(keepWs.ariadneThreadId)!, archivedAt: Date.now() };
+  threads.set(keepWs.ariadneThreadId, retiredKeep);
+  await harness.behavior.emitThreadEvent("thread.archived", { thread: retiredKeep });
+  assert.equal(
+    ((await harness.behavior.callRpc("thread_context", { threadId: keepWs.ariadneThreadId })) as { role: string }).role,
+    "none",
+  );
+  const unarchivedKeep = { ...retiredKeep, archivedAt: null };
+  threads.set(keepWs.ariadneThreadId, unarchivedKeep);
+  await harness.behavior.emitThreadEvent("thread.unarchived", { thread: unarchivedKeep });
+  assert.equal(
+    ((await harness.behavior.callRpc("thread_context", { threadId: keepWs.ariadneThreadId })) as { role: string }).role,
+    "ariadne",
+  );
+
+  await harness.lifecycle.dispose();
+});
+
 test("plugin imports only public SDK surfaces", async () => {
   const scan = await experimental_scanPublicSdkOnly(PACKAGE_ROOT, {
     allow: [

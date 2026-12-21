@@ -401,9 +401,14 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  function activeWorkstreamByAriadne(threadId: string): WorkstreamRow | undefined {
+    const ws = store.workstreamByAriadne(threadId);
+    return ws !== undefined && ws.archived_at === null ? ws : undefined;
+  }
+
   function isManagedThread(threadId: string): boolean {
     return (
-      store.workstreamByAriadne(threadId) !== undefined ||
+      activeWorkstreamByAriadne(threadId) !== undefined ||
       store.activeTaskByWorker(threadId) !== undefined ||
       store.runByThread(threadId) !== undefined ||
       pendingSessionActions.has(threadId)
@@ -596,7 +601,7 @@ export default async function plugin(bb: BbPluginApi) {
     const ws = store.workstream(workstreamName);
     if (ws === undefined || ws.archived_at !== null) throw new Error(`No active workstream "${workstreamName}".`);
     if (threadId === ws.ariadne_thread_id) throw new Error("Cannot adopt the Ariadne manager thread as its own worker.");
-    if (store.workstreamByAriadne(threadId) !== undefined) {
+    if (activeWorkstreamByAriadne(threadId) !== undefined) {
       throw new Error(`Thread ${threadId} is already an Ariadne manager thread.`);
     }
     if (store.runByThread(threadId)?.role === "verifier") {
@@ -619,7 +624,7 @@ export default async function plugin(bb: BbPluginApi) {
 
     const cleanTitle =
       opts?.title?.trim() ||
-      stripMark(thread.title ?? thread.titleFallback ?? threadId, WORKER_MARK) ||
+      stripMark(stripMark(thread.title ?? thread.titleFallback ?? threadId, WORKER_MARK), ARIADNE_MARK) ||
       threadId;
     const task = store.insertTask({
       workstream: ws.name,
@@ -749,43 +754,44 @@ export default async function plugin(bb: BbPluginApi) {
     opts?: { name?: string; links?: string[]; pin?: boolean; continuePrompt?: string },
   ): Promise<{ name: string; adoptedChildren: number; reloadMode: "deferred" | "immediate" }> {
     const existingWs = store.workstreamByAriadne(threadId);
-    if (existingWs !== undefined) {
-      if (existingWs.archived_at !== null) {
-        const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
-        const cleanTitle = (
-          stripMark(thread?.title, ARIADNE_MARK) ||
-          opts?.name?.trim() ||
-          store.workstreamTitle(existingWs)
-        ).slice(0, 120);
-        store.unarchiveWorkstream(existingWs.name);
-        store.updateWorkstream(existingWs.name, { title: cleanTitle });
-        syncingThreads.add(threadId);
-        try {
-          if (thread !== null && thread.archivedAt === null && thread.deletedAt === null) {
-            await bb.sdk.threads
-              .update({ threadId, title: `${ARIADNE_MARK} ${cleanTitle}` })
-              .catch((err: unknown) => bb.log.warn(`re-adopt ariadne title ${threadId}: ${String(err)}`));
-            if (opts?.pin !== false) {
-              await bb.sdk.threads.pin({ threadId }).catch((err: unknown) => bb.log.warn(`re-adopt ariadne pin ${threadId}: ${String(err)}`));
-            }
-            await bb.sdk.threads
-              .updatePluginMetadata({ threadId, set: { role: "ariadne", workstream: existingWs.name } })
-              .catch((err: unknown) => bb.log.warn(`re-adopt ariadne metadata ${threadId}: ${String(err)}`));
-          }
-        } finally {
-          syncingThreads.delete(threadId);
-        }
-        publish();
-        const reloadMode = await scheduleOrRunSessionAction(threadId, {
-          kind: "reload",
-          continuePrompt: opts?.continuePrompt,
-        });
-        return { name: existingWs.name, adoptedChildren: 0, reloadMode };
-      }
+    if (existingWs !== undefined && existingWs.archived_at === null) {
       throw new Error(`Thread ${threadId} is already Ariadne workstream "${existingWs.name}".`);
     }
     if (store.activeTaskByWorker(threadId) !== undefined) {
       throw new Error(`Thread ${threadId} is an active Ariadne worker; detach it before promoting it to its own Ariadne workstream.`);
+    }
+    if (existingWs !== undefined) {
+      const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+      const cleanTitle = (
+        stripMark(thread?.title, ARIADNE_MARK) ||
+        opts?.name?.trim() ||
+        store.workstreamTitle(existingWs)
+      ).slice(0, 120);
+      store.clearDigest(`detached:${existingWs.name}`);
+      store.unarchiveWorkstream(existingWs.name);
+      store.updateWorkstream(existingWs.name, { title: cleanTitle });
+      syncingThreads.add(threadId);
+      try {
+        if (thread !== null && thread.archivedAt === null && thread.deletedAt === null) {
+          await bb.sdk.threads
+            .update({ threadId, title: `${ARIADNE_MARK} ${cleanTitle}` })
+            .catch((err: unknown) => bb.log.warn(`re-adopt ariadne title ${threadId}: ${String(err)}`));
+          if (opts?.pin !== false) {
+            await bb.sdk.threads.pin({ threadId }).catch((err: unknown) => bb.log.warn(`re-adopt ariadne pin ${threadId}: ${String(err)}`));
+          }
+          await bb.sdk.threads
+            .updatePluginMetadata({ threadId, set: { role: "ariadne", workstream: existingWs.name } })
+            .catch((err: unknown) => bb.log.warn(`re-adopt ariadne metadata ${threadId}: ${String(err)}`));
+        }
+      } finally {
+        syncingThreads.delete(threadId);
+      }
+      publish();
+      const reloadMode = await scheduleOrRunSessionAction(threadId, {
+        kind: "reload",
+        continuePrompt: opts?.continuePrompt,
+      });
+      return { name: existingWs.name, adoptedChildren: 0, reloadMode };
     }
     if (store.runByThread(threadId)?.role === "verifier") {
       throw new Error(`Thread ${threadId} is a hidden verifier run.`);
@@ -872,6 +878,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     clearWorkstreamRuntimeState(name);
+    store.digestChanged(`detached:${name}`, "1");
     store.archiveWorkstream(name);
     syncingThreads.add(ws.ariadne_thread_id);
     try {
@@ -903,15 +910,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function reconcileThreadParentChange(threadId: string) {
     if (syncingThreads.has(threadId)) return;
-    if (store.workstreamByAriadne(threadId) !== undefined) return;
+    if (activeWorkstreamByAriadne(threadId) !== undefined) return;
     if (store.runByThread(threadId)?.role === "verifier") return;
     const thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
     if (thread === null || thread.archivedAt !== null || thread.deletedAt !== null) return;
     if (thread.visibility === "hidden" || thread.originKind !== null) return;
 
-    const parentWs =
-      thread.parentThreadId !== null ? store.workstreamByAriadne(thread.parentThreadId) : undefined;
-    const activeParentWs = parentWs !== undefined && parentWs.archived_at === null ? parentWs : undefined;
+    const activeParentWs =
+      thread.parentThreadId !== null ? activeWorkstreamByAriadne(thread.parentThreadId) : undefined;
     const currentTask = store.activeTaskByWorker(threadId);
 
     if (activeParentWs !== undefined) {
@@ -1014,7 +1020,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (child.visibility === "hidden" || child.originKind !== null || child.archivedAt !== null || child.deletedAt !== null) {
             continue;
           }
-          if (store.workstreamByAriadne(child.id) !== undefined) continue;
+          if (activeWorkstreamByAriadne(child.id) !== undefined) continue;
           if (store.runByThread(child.id)?.role === "verifier") continue;
           const existing = store.activeTaskByWorker(child.id);
           if (existing !== undefined && existing.workstream === ws.name) {
@@ -1139,7 +1145,7 @@ export default async function plugin(bb: BbPluginApi) {
       queueOnly?: boolean;
     },
   ): Promise<{ task: Task; queued: boolean; note: string }> {
-    const ws = store.workstreamByAriadne(ariadneThreadId);
+    const ws = activeWorkstreamByAriadne(ariadneThreadId);
     if (ws === undefined) throw new Error("This Ariadne thread has no workstream record.");
 
     const deps = [...new Set((args.dependsOn ?? []).map((d) => d.trim()).filter(Boolean))];
@@ -2171,18 +2177,26 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         }
       }
       let outcome: string;
-      try {
-        await bb.sdk.threads.delete({ threadId: ws.ariadne_thread_id, childThreadsConfirmed: true });
-        outcome = "deleted";
-      } catch (error) {
-        if (isNotFound(error)) {
-          outcome = "already gone";
-        } else {
-          bb.log.warn(`delete ${name}: deleting ${ws.ariadne_thread_id} failed, archiving: ${String(error)}`);
-          await bb.sdk.threads.archive({ threadId: ws.ariadne_thread_id }).catch((archiveError: unknown) => {
-            if (!isNotFound(archiveError)) throw archiveError;
-          });
-          outcome = "archived (delete failed)";
+      const reassignedWorker = store.activeTaskByWorker(ws.ariadne_thread_id);
+      const wasDetached = store.digestValue(`detached:${name}`) !== null;
+      if (reassignedWorker !== undefined) {
+        outcome = `kept (active worker in ${reassignedWorker.workstream})`;
+      } else if (wasDetached) {
+        outcome = "kept (detached standalone thread)";
+      } else {
+        try {
+          await bb.sdk.threads.delete({ threadId: ws.ariadne_thread_id, childThreadsConfirmed: true });
+          outcome = "deleted";
+        } catch (error) {
+          if (isNotFound(error)) {
+            outcome = "already gone";
+          } else {
+            bb.log.warn(`delete ${name}: deleting ${ws.ariadne_thread_id} failed, archiving: ${String(error)}`);
+            await bb.sdk.threads.archive({ threadId: ws.ariadne_thread_id }).catch((archiveError: unknown) => {
+              if (!isNotFound(archiveError)) throw archiveError;
+            });
+            outcome = "archived (delete failed)";
+          }
         }
       }
       store.deleteWorkstream(name);
@@ -4253,7 +4267,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
         const ws =
           threadId === null
             ? undefined
-            : store.workstreamByAriadne(threadId) ??
+            : activeWorkstreamByAriadne(threadId) ??
               (() => {
                 const task = store.activeTaskByWorker(threadId);
                 return task ? store.workstream(task.workstream) : undefined;
@@ -4357,7 +4371,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
   async function onThreadRetired({ thread }: { thread: { id: string; originPluginId: string | null } }) {
     pendingSessionActions.delete(thread.id);
     pendingManagerRetries.delete(thread.id);
-    const ws = store.workstreamByAriadne(thread.id);
+    const ws = activeWorkstreamByAriadne(thread.id);
     if (ws !== undefined) {
       clearWorkstreamRuntimeState(ws.name);
       store.archiveWorkstream(ws.name);
@@ -4390,6 +4404,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
   bb.events.on("thread.unarchived", ({ thread }) => {
     const ws = store.workstreamByAriadne(thread.id);
     if (ws === undefined || ws.archived_at === null) return;
+    if (store.activeTaskByWorker(thread.id) !== undefined || store.digestValue(`detached:${ws.name}`) !== null) return;
     store.unarchiveWorkstream(ws.name);
     publish();
   });
@@ -4720,7 +4735,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             let name = input.positionals.workstream;
             if (!name) {
               const tid = input.options.thread ?? ctx.threadId;
-              const ws = tid ? store.workstreamByAriadne(tid) : undefined;
+              const ws = tid ? activeWorkstreamByAriadne(tid) : undefined;
               if (ws === undefined) {
                 throw new PluginCliError("no workstream", {
                   code: "missing_workstream",
@@ -4847,7 +4862,7 @@ Verify each finding against the original task contract, fix real bugs, re-run te
             const ws = input.positionals.workstream
               ? store.workstream(input.positionals.workstream)
               : ctx.threadId
-                ? store.workstreamByAriadne(ctx.threadId)
+                ? activeWorkstreamByAriadne(ctx.threadId)
                 : undefined;
             if (ws === undefined) {
               throw new PluginCliError("no workstream", {
