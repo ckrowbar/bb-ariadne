@@ -475,7 +475,12 @@ export function openStore(bb: BbPluginApi) {
           );
           if (worker_thread_id !== null) delTurn.run(worker_thread_id);
         }
-        db.prepare("DELETE FROM digest_state WHERE key IN (?, ?, ?)").run(`compact:${name}`, `inflight:${name}`, `mgr-reply:${name}`);
+        db.prepare("DELETE FROM digest_state WHERE key IN (?, ?, ?, ?)").run(
+          `compact:${name}`,
+          `inflight:${name}`,
+          `mgr-reply:${name}`,
+          `detached:${name}`,
+        );
         for (const { thread_id } of runThreads) delTurn.run(thread_id);
         for (const table of ["task_runs", "watches", "tasks", "notes", "note_revisions", "events"]) {
           db.prepare(`DELETE FROM ${table} WHERE workstream = ?`).run(name);
