@@ -38,6 +38,7 @@ import {
   formatExecutionSummary,
   hasExecutionOverrides,
   mergeExecution,
+  resolveSubthreadExecution,
 } from "./src/execution";
 import { workstreamFromSubPath } from "./src/route";
 import { Button } from "@/components/ui/button";
@@ -692,11 +693,11 @@ function AriadneSettingsSection() {
       />
       <ExecutionPickerField
         label="Workers"
-        description="Default for worker and verifier threads unless overridden on a workstream or task."
-        effective={defaults.worker}
+        description="Inherits the Ariadne manager thread's provider, model, reasoning level, and service tier unless overridden here, per workstream, or per task."
+        effective={resolveSubthreadExecution({ ariadne: defaults.ariadne, pluginWorkerDefault: defaults.worker })}
         isCustom={hasExecutionOverrides(defaults.worker)}
-        defaultTag="BB default"
-        resetLabel="Reset to BB default"
+        defaultTag="Matches Ariadne"
+        resetLabel="Reset to match Ariadne"
         hostId={null}
         disabled={saving}
         onChange={(worker) => void persist({ ...defaults, worker })}
@@ -746,7 +747,11 @@ function NewWorkstreamDialog({ open, onOpenChange }: { open: boolean; onOpenChan
 
   const selectedHostId = projects.find((p) => p.id === projectId)?.hostId ?? null;
   const effectiveAriadne = ariadneOverride ? mergeExecution(defaults.ariadne, ariadneOverride) : defaults.ariadne;
-  const effectiveWorker = workerOverride ? mergeExecution(defaults.worker, workerOverride) : defaults.worker;
+  const effectiveWorker = resolveSubthreadExecution({
+    ariadne: effectiveAriadne,
+    pluginWorkerDefault: defaults.worker,
+    workstreamWorker: workerOverride,
+  });
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -819,8 +824,8 @@ function NewWorkstreamDialog({ open, onOpenChange }: { open: boolean; onOpenChan
             label="Worker model"
             effective={effectiveWorker}
             isCustom={workerOverride !== null}
-            defaultTag={hasExecutionOverrides(defaults.worker) ? "Plugin default" : "BB default"}
-            resetLabel="Use default"
+            defaultTag={hasExecutionOverrides(defaults.worker) ? "Plugin default" : "Matches Ariadne"}
+            resetLabel={hasExecutionOverrides(defaults.worker) ? "Use plugin default" : "Match Ariadne"}
             hostId={selectedHostId}
             disabled={pending}
             onChange={setWorkerOverride}
