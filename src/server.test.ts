@@ -31,6 +31,8 @@ function makeHarness(overrides?: {
   prByEnv?: Map<string, Record<string, unknown>>;
   contextTokensByThread?: Map<string, number>;
   diffFilesByEnv?: Map<string, { path: string; changeKind: "modified"; additions: number; deletions: number }[]>;
+  execOptionsByThread?: Map<string, { model: string; reasoningLevel: string; serviceTier: string; permissionMode?: string } | null>;
+  failThreadExecLookup?: Set<string>;
   onCompact?: (threadId: string) => Promise<void> | void;
 }) {
   let threadSeq = 1;
@@ -39,6 +41,10 @@ function makeHarness(overrides?: {
   const prByEnv = overrides?.prByEnv ?? new Map<string, Record<string, unknown>>();
   const contextTokensByThread = overrides?.contextTokensByThread ?? new Map<string, number>();
   const diffFilesByEnv = overrides?.diffFilesByEnv ?? new Map<string, { path: string; changeKind: "modified"; additions: number; deletions: number }[]>();
+  const execOptionsByThread =
+    overrides?.execOptionsByThread ??
+    new Map<string, { model: string; reasoningLevel: string; serviceTier: string; permissionMode?: string } | null>();
+  const failThreadExecLookup = overrides?.failThreadExecLookup ?? new Set<string>();
   const envs = new Map<string, Record<string, unknown>>();
   const threadChangeListeners = new Set<(event: { entity: "thread"; id?: string; changes: string[] }) => void>();
 
@@ -141,6 +147,7 @@ function makeHarness(overrides?: {
           const t = makeThreadResponse({
             id,
             projectId: String(args.projectId ?? "proj_p"),
+            ...(typeof args.providerId === "string" ? { providerId: args.providerId } : {}),
             environmentId,
             title: String(args.title ?? id),
             parentThreadId: typeof args.parentThreadId === "string" ? args.parentThreadId : null,
@@ -149,6 +156,14 @@ function makeHarness(overrides?: {
             visibility: args.visibility ?? "visible",
           });
           threads.set(id, t);
+          if (args.model !== undefined || args.reasoningLevel !== undefined || args.serviceTier !== undefined) {
+            execOptionsByThread.set(id, {
+              model: typeof args.model === "string" ? args.model : "claude-sonnet-5-5",
+              reasoningLevel: typeof args.reasoningLevel === "string" ? args.reasoningLevel : "medium",
+              serviceTier: typeof args.serviceTier === "string" ? args.serviceTier : "default",
+              permissionMode: "full",
+            });
+          }
           return t;
         },
         list: async (args?: { parentThreadId?: string; archived?: boolean }) => {
@@ -159,6 +174,7 @@ function makeHarness(overrides?: {
           });
         },
         get: async ({ threadId }: { threadId: string }) => {
+          if (failThreadExecLookup.has(threadId)) throw new Error(`transient thread lookup error for ${threadId}`);
           const t = threads.get(threadId);
           if (!t) throw new Error(`404 thread ${threadId} not found`);
           return t;
@@ -172,6 +188,19 @@ function makeHarness(overrides?: {
             ...(args.parentThreadId !== undefined ? { parentThreadId: args.parentThreadId } : {}),
           };
           threads.set(args.threadId, next);
+          if (args.model !== undefined || args.reasoningLevel !== undefined) {
+            const cur = execOptionsByThread.get(args.threadId) ?? {
+              model: "claude-sonnet-5-5",
+              reasoningLevel: "medium",
+              serviceTier: "default",
+              permissionMode: "full",
+            };
+            execOptionsByThread.set(args.threadId, {
+              ...cur,
+              ...(typeof args.model === "string" ? { model: args.model } : {}),
+              ...(typeof args.reasoningLevel === "string" ? { reasoningLevel: args.reasoningLevel } : {}),
+            });
+          }
           return { ok: true };
         },
         pin: async ({ threadId }: { threadId: string }) => {
@@ -184,13 +213,20 @@ function makeHarness(overrides?: {
           if (t) threads.set(threadId, { ...t, pinnedAt: null });
           return { ok: true };
         },
-        defaultExecutionOptions: async () => ({
-          providerId: "claude-code",
-          model: "claude-sonnet-5-5",
-          reasoningLevel: "medium",
-          permissionMode: "full",
-          serviceTier: "default",
-        }),
+        defaultExecutionOptions: async ({ threadId }: { threadId: string }) => {
+          if (failThreadExecLookup.has(threadId)) throw new Error(`transient exec options error for ${threadId}`);
+          if (execOptionsByThread.has(threadId)) {
+            const entry = execOptionsByThread.get(threadId) ?? null;
+            return entry === null ? null : { permissionMode: "full", ...entry };
+          }
+          return {
+            providerId: threads.get(threadId)?.providerId ?? "claude-code",
+            model: "claude-sonnet-5-5",
+            reasoningLevel: "medium",
+            permissionMode: "full",
+            serviceTier: "default",
+          };
+        },
         updatePluginMetadata: async () => ({}),
         clearContext: async () => ({ ok: true }),
         interactions: {
@@ -3414,6 +3450,211 @@ test("detached Ariadne manager thread can be adopted as a worker and follows wor
     ((await harness.behavior.callRpc("thread_context", { threadId: keepWs.ariadneThreadId })) as { role: string }).role,
     "ariadne",
   );
+
+  await harness.lifecycle.dispose();
+});
+
+test("sub-threads inherit Ariadne live execution by default across spawn, rotation, and verification unless overridden", async () => {
+  const execOptionsByThread = new Map<
+    string,
+    { model: string; reasoningLevel: string; serviceTier: string; permissionMode?: string } | null
+  >();
+  const failThreadExecLookup = new Set<string>();
+  const { bb, harness, threads } = makeHarness({ execOptionsByThread, failThreadExecLookup });
+  await plugin(bb);
+
+  // Adopt a non-default provider/model thread as Ariadne.
+  const managerThread = makeThreadResponse({
+    id: "thr_codex_mgr",
+    projectId: "proj_p",
+    providerId: "codex",
+    environmentId: "env_mgr",
+    title: "Codex workstream",
+    parentThreadId: null,
+    originPluginId: null,
+    status: "idle",
+    visibility: "visible",
+  });
+  threads.set(managerThread.id, managerThread);
+  execOptionsByThread.set(managerThread.id, {
+    model: "gpt-6.2-sol",
+    reasoningLevel: "high",
+    serviceTier: "fast",
+  });
+
+  const adoptRes = await harness.behavior.runCli(["adopt", "codex-stream", "--thread", managerThread.id]);
+  assert.equal(adoptRes.exitCode, 0);
+
+  // Status shows the effective inherited worker execution.
+  const statusOut = String(
+    await harness.behavior.callAgentTool("ariadne_session", { action: "status" }, { threadId: managerThread.id }),
+  );
+  assert.match(statusOut, /Effective worker execution: codex \/ gpt-6\.2-sol · high · fast/);
+
+  // 1. Default spawn inherits provider, model, reasoning, and service tier from Ariadne.
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Inherited task", prompt: "Implement feature A", verifyMode: "always" },
+    { threadId: managerThread.id },
+  );
+  type SpawnCallArg = {
+    title?: string;
+    providerId?: string;
+    model?: string;
+    reasoningLevel?: string;
+    serviceTier?: string;
+    visibility?: string;
+  };
+  const firstSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(firstSpawn.providerId, "codex");
+  assert.equal(firstSpawn.model, "gpt-6.2-sol");
+  assert.equal(firstSpawn.reasoningLevel, "high");
+  assert.equal(firstSpawn.serviceTier, "fast");
+
+  const boardAfterFirst = (await harness.behavior.callRpc("board", { workstream: "codex-stream" })) as {
+    tasks: { id: string; workerThreadId: string | null }[];
+  };
+  const task1 = boardAfterFirst.tasks[0]!;
+  assert.ok(task1.workerThreadId !== null);
+
+  // 2. Hidden verifier also inherits Ariadne's execution.
+  await harness.behavior.callAgentTool(
+    "ariadne_report",
+    { status: "done", note: "Implemented feature A" },
+    { threadId: task1.workerThreadId },
+  );
+  const verifierSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(verifierSpawn.visibility, "hidden");
+  assert.equal(verifierSpawn.providerId, "codex");
+  assert.equal(verifierSpawn.model, "gpt-6.2-sol");
+  assert.equal(verifierSpawn.reasoningLevel, "high");
+  assert.equal(verifierSpawn.serviceTier, "fast");
+
+  // 3. Rotating a worker also inherits Ariadne's execution.
+  await harness.behavior.callAgentTool(
+    "ariadne_steer",
+    { taskId: task1.id, rotate: true, message: "Fresh context follow-up" },
+    { threadId: managerThread.id },
+  );
+  const rotatedSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(rotatedSpawn.providerId, "codex");
+  assert.equal(rotatedSpawn.model, "gpt-6.2-sol");
+  assert.equal(rotatedSpawn.reasoningLevel, "high");
+  assert.equal(rotatedSpawn.serviceTier, "fast");
+
+  // 4. Switching Ariadne's live model/reasoning in BB UI immediately applies to new spawns.
+  execOptionsByThread.set(managerThread.id, {
+    model: "gpt-6.2-mini",
+    reasoningLevel: "medium",
+    serviceTier: "default",
+  });
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Live switched task", prompt: "Implement feature B", verifyMode: "off" },
+    { threadId: managerThread.id },
+  );
+  const switchedSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(switchedSpawn.providerId, "codex");
+  assert.equal(switchedSpawn.model, "gpt-6.2-mini");
+  assert.equal(switchedSpawn.reasoningLevel, "medium");
+  assert.equal(switchedSpawn.serviceTier, "default");
+
+  // 5. Parent Ariadne can override just reasoningLevel while keeping provider/model/tier.
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Low reasoning task", prompt: "Quick docs tweak", reasoningLevel: "low", verifyMode: "off" },
+    { threadId: managerThread.id },
+  );
+  const lowReasoningSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(lowReasoningSpawn.providerId, "codex");
+  assert.equal(lowReasoningSpawn.model, "gpt-6.2-mini");
+  assert.equal(lowReasoningSpawn.reasoningLevel, "low");
+  assert.equal(lowReasoningSpawn.serviceTier, "default");
+
+  // 6. Parent Ariadne can override to a completely different provider + model without leaking tier.
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    {
+      title: "Cross-provider task",
+      prompt: "Run on Claude",
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: "high",
+      verifyMode: "off",
+    },
+    { threadId: managerThread.id },
+  );
+  const crossProviderSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(crossProviderSpawn.providerId, "claude-code");
+  assert.equal(crossProviderSpawn.model, "claude-opus-5-5");
+  assert.equal(crossProviderSpawn.reasoningLevel, "high");
+  assert.equal(crossProviderSpawn.serviceTier, undefined);
+
+  // 7. Explicit plugin Settings > Workers and workstream worker defaults override inheritance,
+  //    and clearing them restores inheritance from Ariadne.
+  await harness.behavior.callRpc("agent_defaults_set", {
+    ariadne: { providerId: null, model: null, reasoningLevel: null, serviceTier: null },
+    worker: { providerId: "claude-code", model: "claude-sonnet-5-5", reasoningLevel: "medium", serviceTier: null },
+  });
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Plugin default task", prompt: "Uses plugin default", verifyMode: "off" },
+    { threadId: managerThread.id },
+  );
+  const pluginDefaultSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(pluginDefaultSpawn.providerId, "claude-code");
+  assert.equal(pluginDefaultSpawn.model, "claude-sonnet-5-5");
+  assert.equal(pluginDefaultSpawn.reasoningLevel, "medium");
+
+  await harness.behavior.callAgentTool(
+    "ariadne_session",
+    { action: "set-defaults", workerProviderId: "claude-code", workerModel: "claude-opus-5-5", workerReasoningLevel: "high" },
+    { threadId: managerThread.id },
+  );
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Workstream override task", prompt: "Uses workstream override", verifyMode: "off" },
+    { threadId: managerThread.id },
+  );
+  const wsOverrideSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(wsOverrideSpawn.providerId, "claude-code");
+  assert.equal(wsOverrideSpawn.model, "claude-opus-5-5");
+  assert.equal(wsOverrideSpawn.reasoningLevel, "high");
+
+  // Reset both overrides -> back to inheriting Ariadne's live execution.
+  await harness.behavior.callAgentTool(
+    "ariadne_session",
+    { action: "set-defaults", resetWorkerDefaults: true },
+    { threadId: managerThread.id },
+  );
+  await harness.behavior.callRpc("agent_defaults_set", {
+    ariadne: { providerId: null, model: null, reasoningLevel: null, serviceTier: null },
+    worker: { providerId: null, model: null, reasoningLevel: null, serviceTier: null },
+  });
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Restored inheritance task", prompt: "Back to Ariadne live exec", verifyMode: "off" },
+    { threadId: managerThread.id },
+  );
+  const restoredSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(restoredSpawn.providerId, "codex");
+  assert.equal(restoredSpawn.model, "gpt-6.2-mini");
+  assert.equal(restoredSpawn.reasoningLevel, "medium");
+  assert.equal(restoredSpawn.serviceTier, "default");
+
+  // 8. If live thread lookup fails transiently, fall back to stored Ariadne execution.
+  failThreadExecLookup.add(managerThread.id);
+  await harness.behavior.callAgentTool(
+    "ariadne_spawn_worker",
+    { title: "Fallback task", prompt: "Survives SDK error", verifyMode: "off" },
+    { threadId: managerThread.id },
+  );
+  const fallbackSpawn = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as SpawnCallArg;
+  assert.equal(fallbackSpawn.providerId, "codex");
+  assert.equal(fallbackSpawn.model, "gpt-6.2-sol");
+  assert.equal(fallbackSpawn.reasoningLevel, "high");
+  assert.equal(fallbackSpawn.serviceTier, "fast");
+  failThreadExecLookup.delete(managerThread.id);
 
   await harness.lifecycle.dispose();
 });

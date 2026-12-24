@@ -7,6 +7,7 @@ import {
   mergeExecution,
   normalizeExecution,
   parseExecutionJson,
+  resolveSubthreadExecution,
   serializeExecutionJson,
   toSpawnExecutionArgs,
 } from "./execution.ts";
@@ -142,5 +143,67 @@ test("formatExecutionSummary renders compact labels and skips default tier", () 
       serviceTier: "fast",
     }),
     "claude-code / claude-opus-5-5 · max · fast",
+  );
+});
+
+test("resolveSubthreadExecution inherits Ariadne execution by default and applies overrides in precedence order", () => {
+  const ariadne = {
+    providerId: "codex",
+    model: "gpt-6.2-sol",
+    reasoningLevel: "high" as const,
+    serviceTier: "fast",
+  };
+
+  assert.deepEqual(resolveSubthreadExecution({ ariadne }), ariadne);
+  assert.deepEqual(resolveSubthreadExecution({}), EMPTY_EXECUTION);
+
+  // Per-task reasoning override keeps inherited provider, model, and service tier.
+  assert.deepEqual(
+    resolveSubthreadExecution({ ariadne, taskOverride: { reasoningLevel: "low" } }),
+    {
+      providerId: "codex",
+      model: "gpt-6.2-sol",
+      reasoningLevel: "low",
+      serviceTier: "fast",
+    },
+  );
+
+  // Per-task model override keeps provider and drops incompatible reasoning/tier.
+  assert.deepEqual(
+    resolveSubthreadExecution({ ariadne, taskOverride: { model: "gpt-6.2-mini" } }),
+    {
+      providerId: "codex",
+      model: "gpt-6.2-mini",
+      reasoningLevel: null,
+      serviceTier: null,
+    },
+  );
+
+  // Precedence: ariadne < pluginWorkerDefault < workstreamWorker < taskOverride.
+  assert.deepEqual(
+    resolveSubthreadExecution({
+      ariadne,
+      pluginWorkerDefault: { providerId: "claude-code", model: "claude-sonnet-5-5", reasoningLevel: "medium" },
+    }),
+    {
+      providerId: "claude-code",
+      model: "claude-sonnet-5-5",
+      reasoningLevel: "medium",
+      serviceTier: null,
+    },
+  );
+  assert.deepEqual(
+    resolveSubthreadExecution({
+      ariadne,
+      pluginWorkerDefault: { providerId: "claude-code", model: "claude-sonnet-5-5", reasoningLevel: "medium" },
+      workstreamWorker: { model: "claude-opus-5-5", reasoningLevel: "high" },
+      taskOverride: { reasoningLevel: "low" },
+    }),
+    {
+      providerId: "claude-code",
+      model: "claude-opus-5-5",
+      reasoningLevel: "low",
+      serviceTier: null,
+    },
   );
 });

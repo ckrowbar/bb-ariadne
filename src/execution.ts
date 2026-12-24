@@ -119,6 +119,19 @@ export function mergeExecution(base: ExecutionConfig, override?: Partial<Executi
   };
 }
 
+export function resolveSubthreadExecution(input: {
+  ariadne?: Partial<ExecutionConfig> | null;
+  pluginWorkerDefault?: Partial<ExecutionConfig> | null;
+  workstreamWorker?: Partial<ExecutionConfig> | null;
+  taskOverride?: Partial<ExecutionConfig> | null;
+}): ExecutionConfig {
+  let resolved = normalizeExecution(input.ariadne);
+  resolved = mergeExecution(resolved, input.pluginWorkerDefault);
+  resolved = mergeExecution(resolved, input.workstreamWorker);
+  resolved = mergeExecution(resolved, input.taskOverride);
+  return resolved;
+}
+
 export interface SpawnExecutionArgs {
   providerId?: string;
   model?: string;

@@ -40,7 +40,7 @@ bb plugin install . --yes
 
 ### Optional configuration
 
-- **Default models:** Open **Settings > Installed plugins > Ariadne > Agents** to set default providers, models, and reasoning levels for managers, workers, and verifiers (or override them per workstream).
+- **Default models:** Workers, rotated runs, and hidden verifiers inherit their Ariadne manager thread's live provider, model, reasoning level, and service tier by default. Open **Settings > Installed plugins > Ariadne > Agents** to set explicit plugin defaults, or override per workstream or per task.
 - **Plugin settings:** Run `bb plugin config ariadne` to configure a branch naming convention, `pluginProjectId` (for self-improvement PRs), `githubTokenCommand` (optional org-scoped HTTPS GitHub token command), verification defaults, auto-reactions, or rotation/compaction thresholds, then run `bb plugin reload ariadne`. Thread concurrency is managed natively by BB (`bb concurrency-limit`).
 
 ### Update

@@ -35,10 +35,12 @@ import {
 } from "./src/contract.ts";
 import { openStore, type WorkstreamRow } from "./src/db.ts";
 import {
+  formatExecutionSummary,
   isReasoningLevel,
   mergeExecution,
   normalizeAgentDefaults,
   normalizeExecution,
+  resolveSubthreadExecution,
   toSpawnExecutionArgs,
 } from "./src/execution.ts";
 import {
@@ -1046,10 +1048,28 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  async function resolveAriadneExecution(ws: WorkstreamRow): Promise<ExecutionConfig> {
+    const [thread, execOpts] = await Promise.all([
+      bb.sdk.threads.get({ threadId: ws.ariadne_thread_id }).catch(() => null),
+      bb.sdk.threads.defaultExecutionOptions({ threadId: ws.ariadne_thread_id }).catch(() => null),
+    ]);
+    const live = normalizeExecution({
+      providerId: thread?.providerId ?? null,
+      model: execOpts?.model ?? null,
+      reasoningLevel: execOpts?.reasoningLevel ?? null,
+      serviceTier: execOpts?.serviceTier ?? null,
+    });
+    return mergeExecution(store.ariadneExecution(ws), live);
+  }
+
   async function resolveWorkerExecution(ws: WorkstreamRow, taskOverride?: Partial<ExecutionConfig> | null): Promise<ExecutionConfig> {
-    const defaults = await getAgentDefaults();
-    const workstreamWorker = store.workerExecution(ws);
-    return mergeExecution(mergeExecution(defaults.worker, workstreamWorker), normalizeExecution(taskOverride));
+    const [defaults, ariadneExec] = await Promise.all([getAgentDefaults(), resolveAriadneExecution(ws)]);
+    return resolveSubthreadExecution({
+      ariadne: ariadneExec,
+      pluginWorkerDefault: defaults.worker,
+      workstreamWorker: store.workerExecution(ws),
+      taskOverride,
+    });
   }
 
   function enrichPromptWithDependencies(task: Task): string {
@@ -3282,10 +3302,10 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       dependsMode: z.enum(DEPENDS_MODES).optional().describe("'done' (default) waits for upstream done/merged; 'pr-opened' unblocks once upstream has a PR"),
       verifyMode: z.enum(VERIFY_MODES).optional().describe("Clean-context verifier policy: 'auto' (default), 'always', or 'off'"),
       queueOnly: z.boolean().optional().describe("Queue without starting immediately"),
-      providerId: z.string().optional().describe("Provider override for this worker"),
-      model: z.string().optional().describe("Model override for this worker"),
-      reasoningLevel: z.enum(REASONING_LEVELS).optional().describe("Reasoning level override for this worker"),
-      serviceTier: z.string().optional().describe("Service tier override for this worker"),
+      providerId: z.string().optional().describe("Provider override for this worker (defaults to this Ariadne thread's provider)"),
+      model: z.string().optional().describe("Model override for this worker (defaults to this Ariadne thread's model)"),
+      reasoningLevel: z.enum(REASONING_LEVELS).optional().describe("Reasoning level override for this worker (defaults to this Ariadne thread's reasoning level)"),
+      serviceTier: z.string().optional().describe("Service tier override for this worker (defaults to this Ariadne thread's service tier)"),
       baseBranch: z.string().optional().describe("Base branch to fork from; defaults to repo default branch or single pr-opened dependency branch"),
     }),
     async execute(args, { threadId }) {
@@ -3502,7 +3522,10 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       workerModel: z.string().nullable().optional().describe("For set-defaults: default model for new workers"),
       workerReasoningLevel: z.enum(REASONING_LEVELS).nullable().optional().describe("For set-defaults: default reasoning level for new workers"),
       workerServiceTier: z.string().nullable().optional().describe("For set-defaults: default service tier for new workers"),
-      resetWorkerDefaults: z.boolean().optional().describe("For set-defaults: clear workstream worker overrides back to plugin/BB defaults"),
+      resetWorkerDefaults: z
+        .boolean()
+        .optional()
+        .describe("For set-defaults: clear workstream worker overrides back to plugin default or inheriting this Ariadne thread"),
       addLinks: z.array(z.string()).max(20).optional().describe("For set-defaults: append ticket/doc URLs to the workstream"),
       removeLinks: z.array(z.string()).max(20).optional().describe("For set-defaults: remove URLs from the workstream"),
       configPatch: z
@@ -3532,18 +3555,34 @@ Verify each finding against the original task contract, fix real bugs, re-run te
       if (typeof ws === "string") return errorText(ws);
       try {
         if (args.action === "status") {
-          const [thread, execOpts, tokens] = await Promise.all([
+          const [thread, execOpts, tokens, defaults] = await Promise.all([
             bb.sdk.threads.get({ threadId }).catch(() => null),
             bb.sdk.threads.defaultExecutionOptions({ threadId }).catch(() => null),
             readContextTokens(threadId),
+            getAgentDefaults(),
           ]);
           const displayTitle = store.workstreamTitle(ws);
           const prComments = store.prCommentPrefs(ws);
+          const ariadneExec = mergeExecution(
+            store.ariadneExecution(ws),
+            normalizeExecution({
+              providerId: thread?.providerId ?? null,
+              model: execOpts?.model ?? null,
+              reasoningLevel: execOpts?.reasoningLevel ?? null,
+              serviceTier: execOpts?.serviceTier ?? null,
+            }),
+          );
+          const effectiveWorker = resolveSubthreadExecution({
+            ariadne: ariadneExec,
+            pluginWorkerDefault: defaults.worker,
+            workstreamWorker: store.workerExecution(ws),
+          });
           const lines = [
             `Workstream: ${displayTitle}${displayTitle !== ws.name ? ` (id: ${ws.name})` : ""} (thread @thread:${threadId})`,
             `Session: provider=${thread?.providerId ?? "?"} model=${execOpts?.model ?? "?"} reasoning=${execOpts?.reasoningLevel ?? "?"} tier=${execOpts?.serviceTier ?? "default"} pinned=${thread?.pinnedAt !== null && thread?.pinnedAt !== undefined}`,
             `Context: ${tokens !== null ? `${tokens.toLocaleString()} tokens` : "unknown"} (auto-compact at ${config.managerCompactTokens.toLocaleString()})`,
             `PR comment wake-ups (this thread): users=${prComments.users}, bots=${prComments.bots}${config.notifyPrComments ? "" : " (disabled globally via notifyPrComments=false)"}`,
+            `Effective worker execution: ${formatExecutionSummary(effectiveWorker) ?? "BB default"}`,
             `Workstream worker defaults: ${JSON.stringify(store.workerExecution(ws))}`,
             `Links: ${store.links(ws).join(", ") || "none"}`,
             `Orchestrator config: reconcileSeconds=${config.reconcileSeconds}, verifyByDefault=${config.verifyByDefault} (maxVerifyRetries=${config.maxVerifyRetries}), autoReactCi=${config.autoReactCi}${config.ignoredCiChecks ? ` (ignoredCiChecks=${config.ignoredCiChecks})` : ""}, autoReactConflicts=${config.autoReactConflicts}, autoReactReviews=${config.autoReactReviews} (maxReactionRetries=${config.maxReactionRetries}), notifyPrComments=${config.notifyPrComments} (ignoreSlashCommandComments=${config.ignoreSlashCommandComments}, ignorePrAuthorComments=${config.ignorePrAuthorComments}), workerRotateTokens=${config.workerRotateTokens}`,
